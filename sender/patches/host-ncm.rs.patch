@@ -1,0 +1,116 @@
+--- a/carplay/src/host/ncm.rs
++++ b/carplay/src/host/ncm.rs
+@@ -1,3 +1,5 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! CDC-NCM link bring-up + IPv6 link-local + Bonjour/mDNS discovery.
+ //!
+ //! Once the car is a USB host-side device exposing a CDC-NCM interface, the
+@@ -145,10 +147,12 @@
+     // we cannot answer its IPv4 mDNS queries (and the car uses that path). Static-
+     // assign the address the car offers (192.168.0.2/24); harmless if it already
+     // exists. Without it `_carplay-ctrl` never resolves over IPv4.
++    if crate::debug::env_flag("RASCAR_NCM_IPV4", false) {
+     if let Err(e) = run_ip(&["addr", "add", "192.168.0.2/24", "dev", &ifname]).await {
+         debug!("ncm: could not add IPv4 192.168.0.2/24 on '{ifname}' (may already exist): {e}");
+     } else {
+         info!("ncm: assigned IPv4 192.168.0.2/24 on '{ifname}'");
++    }
+     }
+ 
+     // Poll for an IPv6 link-local (SLAAC is near-instant but allow slack).
+@@ -224,74 +228,23 @@
+ /// proven to belong to the car's USB device — a warm fallback onto a leftover
+ /// gadget `usb0` would let Phase 3 report a network link the car is not on.
+ async fn find_ncm_interface(
+-    pre_existing: &HashSet<String>,
++    _pre_existing: &HashSet<String>,
+     car_sysfs: Option<&Path>,
+ ) -> Result<String> {
+-    // Re-scan a few times: the netif can lag the USB enumeration slightly.
+-    for attempt in 1..=10u32 {
+-        let mut usb_ifaces: Vec<String> = Vec::new();
+-        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+-            for e in rd.flatten() {
+-                let name = match e.file_name().into_string() {
+-                    Ok(n) => n,
+-                    Err(_) => continue,
+-                };
+-                if name == "lo" {
+-                    continue;
+-                }
+-                // A netif that sits under the car's USB device is the answer,
+-                // whatever udev renamed it to. Measured at the car: cdc_ncm
+-                // registers `usb0` and udev renames it `enu1i1` ~230 ms later.
+-                if let Some(car) = car_sysfs {
+-                    if netif_belongs_to_device(&name, car) {
+-                        info!("ncm: '{name}' is backed by the car's USB device ({}) — selected", car.display());
++    let car = car_sysfs.context("NCM requires a USB parent")?;
++    for _ in 0..40 {
++        if let Ok(entries)=std::fs::read_dir("/sys/class/net") {
++            for entry in entries.flatten() {
++                let Ok(name)=entry.file_name().into_string() else {continue};
++                if !netif_belongs_to_device(&name,car) {continue}
++                if let Ok(driver)=std::fs::canonicalize(entry.path().join("device/driver")) {
++                    if driver.ends_with("cdc_ncm") || driver.ends_with("cdc_ether") {
+                         return Ok(name);
+                     }
+                 }
+-                // Is it USB-backed? The `device` symlink is RELATIVE
+-                // (`../../../7-1:1.1`), so resolve it: only the absolute path
+-                // names the `usb` bus.
+-                let dev_link = format!("/sys/class/net/{name}/device");
+-                let is_usb = std::fs::canonicalize(&dev_link)
+-                    .map(|t| t.to_string_lossy().contains("/usb"))
+-                    .unwrap_or(false)
+-                    || name.starts_with("usb")
+-                    || name.starts_with("enx");
+-                if is_usb {
+-                    usb_ifaces.push(name);
+-                }
+-            }
+-        }
+-        debug!("ncm: scan #{attempt} USB netifs: {usb_ifaces:?}");
+-
+-        // Prefer one that is new since the snapshot.
+-        if let Some(fresh) = usb_ifaces.iter().find(|n| !pre_existing.contains(*n)) {
+-            return Ok(fresh.clone());
+-        }
+-        // Otherwise the only USB netif — but only if it is demonstrably the
+-        // car's. Without that proof this is the stale gadget/dongle trap.
+-        if usb_ifaces.len() == 1 {
+-            match car_sysfs {
+-                Some(car) if netif_belongs_to_device(&usb_ifaces[0], car) => {
+-                    warn!(
+-                        "ncm: no *new* USB netif, but '{}' is backed by the car's USB device ({}) — using it",
+-                        usb_ifaces[0],
+-                        car.display()
+-                    );
+-                    return Ok(usb_ifaces[0].clone());
+-                }
+-                Some(car) => debug!(
+-                    "ncm: only USB netif '{}' is NOT under the car's USB device ({}) — not a fallback candidate",
+-                    usb_ifaces[0],
+-                    car.display()
+-                ),
+-                None => debug!(
+-                    "ncm: only USB netif '{}' cannot be attributed to the car (no device path) — not a fallback candidate",
+-                    usb_ifaces[0]
+-                ),
+-            }
+-        }
+-        tokio::time::sleep(Duration::from_millis(500)).await;
++            }
++        }
++        tokio::time::sleep(Duration::from_millis(125)).await;
+     }
+     bail!(
+         "ncm: could not identify the car's NCM network interface — no new USB netif appeared, and          no existing one is backed by the car's USB device. // TODO(hw): check `ip link` and          `ls -l /sys/class/net/*/device` on the board with the car attached."
+@@ -358,6 +311,7 @@
+ /// so responders on other links (the board's own WiFi/Ethernet) are dropped.
+ pub async fn discover_airplay(timeout: Duration, ifname: Option<&str>) -> Vec<AirPlayEndpoint> {
+     let mut found: Vec<AirPlayEndpoint> = Vec::new();
++    if ifname.is_none() { return found; }
+     for service in MDNS_SERVICES {
+         match browse_service(service, timeout, ifname).await {
+             Ok(mut eps) => {

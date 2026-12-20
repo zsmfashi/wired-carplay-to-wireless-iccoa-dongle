@@ -1,0 +1,52 @@
+name: Source and loopback tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    container: debian:trixie-slim
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Debian build dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git rustup build-essential pkg-config device-tree-compiler shellcheck \
+            python3 python3-av python3-cryptography python3-numpy python3-pil \
+            fonts-wqy-microhei fonts-dejavu-core ffmpeg \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Export the tracked source into a clean, unprivileged workspace
+        run: |
+          set -euo pipefail
+          useradd --create-home --shell /bin/bash builder
+          install -d -o builder -g builder /home/builder/source
+          git -c safe.directory="$GITHUB_WORKSPACE" archive HEAD | runuser -u builder -- tar -x -C /home/builder/source
+      - name: Verify local media, USB state machines and ARM64 packaging
+        working-directory: /home/builder/source
+        run: |
+          set -euo pipefail
+          runuser -u builder -- bash -euo pipefail -c '
+          export CARGO_BUILD_JOBS=2 RUSTUP_NO_UPDATE_CHECK=1
+          rustup set profile minimal
+          rustup toolchain install 1.100.1
+          rustup default 1.100.1
+          rustup target add aarch64-unknown-linux-gnu
+          python3 -B tools/audit.py
+          shellcheck tools/*.sh tests/*.sh bench/*.sh hardware/*.sh
+          python3 -B tools/prepare_sender.py --fetch
+          bash tools/verify.sh quick
+          bash tools/build_arm64.sh
+          ' </dev/null
+          test -s build/picarlink_0.1.0~alpha1-1_arm64.deb
+          test "$(dpkg-deb -f build/picarlink_*_arm64.deb Architecture)" = arm64

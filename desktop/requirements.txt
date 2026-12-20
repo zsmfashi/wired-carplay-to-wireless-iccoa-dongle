@@ -1,0 +1,3 @@
+# The optional desktop preview also needs Tk. Export uses the standard library.
+av>=14,<18
+Pillow>=11,<14

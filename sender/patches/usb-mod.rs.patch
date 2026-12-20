@@ -1,0 +1,25 @@
+--- a/carplay/src/usb/mod.rs
++++ b/carplay/src/usb/mod.rs
+@@ -1,14 +1,20 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! USB gadget layer for the CarPlay transmitter.
+ //!
+-//! Presents the OrangePi 5 Plus USB-C OTG port to the car head unit as an
++//! Presents the Raspberry Pi 5 USB-C OTG port to the car head unit as an
+ //! **Apple device (iPhone)** so the car initiates its CarPlay attach sequence.
+ //!
+ //! - [`gadget`] — configfs gadget (Apple VID/PID/strings, bind/unbind to UDC).
+ //! - [`ffs`] — FunctionFS: minimal descriptors + the ep0 control-request loop
+-//!   that captures and logs everything the car sends, including the CarPlay
++//!   that handles enumeration and the CarPlay
+ //!   USB role-switch vendor request.
+ 
+ pub mod gadget;
+ pub mod ffs;
+ pub mod hid_iap2;
++pub mod pre_switch;
++// Upstream persona tests stay isolated from the deployed USB path.
++#[cfg(test)]
++#[allow(dead_code)]
+ pub mod aoa_probe;

@@ -1,0 +1,17 @@
+--- a/carplay/src/airplay/mod.rs
++++ b/carplay/src/airplay/mod.rs
+@@ -1,3 +1,5 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! Phase 4 — **AirPlay/CarPlay control handshake + FairPlay SAP (the GO/NO-GO gate).**
+ //!
+ //! After Phase 3 yields an [`AirPlayEndpoint`] (the car's `_airplay._tcp` /
+@@ -324,7 +326,7 @@
+ 
+         info!("→ setup_streams (requested {width}x{height})");
+         let session_uuid = generate_uuid();
+-        let device_id = crate::DEVICE_MAC.to_string(); // stable MAC (was random uuid_to_mac); sessionUUID stays random
++        let device_id = crate::pibox::device_id().to_string(); // stable MAC (was random uuid_to_mac); sessionUUID stays random
+         let stream_connection_id = (now_nanos() & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+         let peer = self.rtsp.peer();
+         let video_uri = format!("rtsp://{}/{}", peer, stream_connection_id);

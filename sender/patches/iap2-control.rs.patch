@@ -1,0 +1,26 @@
+--- a/carplay/src/iap2/control.rs
++++ b/carplay/src/iap2/control.rs
+@@ -1,3 +1,5 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! iAP2 control session — **Device side**.
+ //!
+ //! Derived from usenocturne/iap2-rs (`src/session/control.rs` + `src/auth.rs`,
+@@ -1054,7 +1056,7 @@
+ /// the USB identifier from the gadget serial so the two stay consistent with what
+ /// the car already saw at enumeration.
+ pub fn device_transport_identifier_params() -> Vec<(u16, Vec<u8>)> {
+-    let bt = format!("{}\0", crate::DEVICE_MAC);
++    let bt = format!("{}\0", crate::pibox::device_id());
+     let usb = format!("{}\0", usb_transport_identifier());
+     vec![(0x0000, bt.into_bytes()), (0x0001, usb.into_bytes())]
+ }
+@@ -1062,7 +1064,7 @@
+ /// 24 uppercase hex characters, matching the shape a real iPhone reports.
+ /// Derived from the MAC we advertise so a capture can be tied back to a run.
+ fn usb_transport_identifier() -> String {
+-    let hex: String = crate::DEVICE_MAC.chars().filter(|c| c.is_ascii_hexdigit()).collect();
++    let hex: String = crate::pibox::device_id().chars().filter(|c| c.is_ascii_hexdigit()).collect();
+     let mut s = hex.to_ascii_uppercase();
+     while s.len() < 24 {
+         s.push('0');

@@ -1,0 +1,43 @@
+name: 车机适配或故障
+description: 用匿名参数报告最后成功的阶段
+title: "[兼容性] "
+body:
+  - type: markdown
+    attributes:
+      value: 请先看贡献规范和隐私说明。请勿上传原始日志、真实截图、配对资料、设备标识或网络地址。
+  - type: dropdown
+    id: environment
+    attributes:
+      label: 复现环境
+      options:
+        - 合成回环
+        - 树莓派台架
+        - 停车实测
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: 项目版本、板卡与配置名
+      placeholder: 例如 Pi 5，generic，1280×720
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: 期望、实际表现和复现次数
+      description: 使用车机 A 等代称。说明有线 CarPlay 基线和无线 ICCOA 支持情况。
+    validations:
+      required: true
+  - type: textarea
+    id: checkpoint
+    attributes:
+      label: 最后成功的事件和下一个失败事件
+      description: 仅提供阶段、相对毫秒、计数或错误码。不要粘贴完整日志。
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私复核
+      options:
+        - label: 已移除所有个人信息、设备标识和凭据。
+          required: true

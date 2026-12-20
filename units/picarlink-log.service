@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: 0BSD
+[Unit]
+PartOf=picarlink.target
+Description=Carplay Pi boot and event history
+After=local-fs.target
+Before=picarlink-radio.service picarlink-car.service picarlink-ap.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 -B /usr/libexec/picarlink/logbook.py
+Restart=always
+RestartSec=1
+RuntimeDirectory=picarlink
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+LogsDirectory=picarlink
+LogsDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+TimeoutStopSec=4

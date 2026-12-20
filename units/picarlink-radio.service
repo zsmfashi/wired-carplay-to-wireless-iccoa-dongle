@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: 0BSD
+[Unit]
+PartOf=picarlink.target picarlink-ap.service
+Description=Pi 5 Bluetooth discovery, ICCOA sessions and media
+After=picarlink-log.service picarlink-ap.service
+Wants=picarlink-log.service picarlink-ap.service
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/picarlink/settings
+Type=simple
+ExecStartPre=/usr/bin/test -f /run/picarlink/passphrase
+ExecStart=/usr/bin/python3 -B /usr/libexec/picarlink/radio.py
+ExecStopPost=/usr/bin/rm -f /run/picarlink/pairing-code
+Restart=always
+RestartSec=2
+TimeoutStopSec=3
+UMask=0077
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+StateDirectory=picarlink
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/picarlink
+ProtectHome=yes
+PrivateTmp=yes
+Environment=OPENBLAS_NUM_THREADS=1
+MemoryHigh=260M
+MemoryMax=360M

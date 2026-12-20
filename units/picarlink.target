@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: 0BSD
+[Unit]
+Description=PiCarLink projection
+Wants=picarlink-log.service picarlink-ap.service picarlink-radio.service picarlink-car.service
+ConditionPathExists=/etc/picarlink/settings
+
+[Install]
+WantedBy=multi-user.target

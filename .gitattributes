@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.patch text eol=lf whitespace=-blank-at-eol
+*.sh text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.lock text eol=lf
+*.md text eol=lf

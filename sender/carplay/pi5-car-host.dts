@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/dts-v1/;
+/plugin/;
+
+/* Runtime only. Use the Pi 5 Type-C controller, leaving power and RP1 alone. */
+/ {
+    compatible = "brcm,bcm2712";
+    fragment@0 {
+        target-path = "/axi/usb@480000";
+        __overlay__ {
+            dr_mode = "host";
+        };
+    };
+};

@@ -1,0 +1,127 @@
+--- a/carplay/src/host/usb_host.rs
++++ b/carplay/src/host/usb_host.rs
+@@ -1,8 +1,10 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! Host-side USB: discover the car (now a USB **device**) and expose its iAP2
+ //! vendor bulk interface as a `tokio::io::AsyncRead + AsyncWrite` transport that
+ //! Phase 2's [`crate::iap2::Iap2Device`] consumes.
+ //!
+-//! After [`super::role_switch::switch_to_host`] flips `fc000000.usb` to host
++//! After [`super::role_switch::switch_to_host`] flips `1000480000.usb` to host
+ //! mode, the car enumerates on our bus exposing (at least):
+ //!   * a **vendor-specific** interface (class `0xFF`) carrying **iAP2** over a
+ //!     bulk IN + bulk OUT endpoint pair, and
+@@ -99,6 +101,7 @@
+     let mut attempt: u64 = 0;
+     // Devices already described in the log, so each is dumped once, not per poll.
+     let mut seen: HashSet<String> = HashSet::new();
++    let mut scan_errors=0u32;
+ 
+     loop {
+         attempt += 1;
+@@ -114,10 +117,7 @@
+                 "usb-host: scan #{attempt} ({} ms elapsed) — no matching car device yet",
+                 started.elapsed().as_millis()
+             ),
+-            Err(e) => warn!(
+-                "usb-host: scan #{attempt} ({} ms elapsed) error: {e:#}",
+-                started.elapsed().as_millis()
+-            ),
++            Err(_) => {scan_errors=scan_errors.saturating_add(1);},
+         }
+         // One role snapshot shortly after the switch: the kernel applies role
+         // changes asynchronously, so this shows whether the port really moved.
+@@ -126,6 +126,9 @@
+         }
+ 
+         if tokio::time::Instant::now() >= deadline {
++            crate::pibox::event("usb","usb_wait",serde_json::json!({
++                "count":seen.len(),"errors":scan_errors,"ms":started.elapsed().as_millis()
++            }));
+             warn!(
+                 "usb-host: giving up after {attempt} scan(s) / {} ms; {} distinct USB device(s) were seen (see debug inventory)",
+                 started.elapsed().as_millis(),
+@@ -151,6 +154,10 @@
+     debug!("usb-host: {} USB device(s) on the bus", devices.len());
+ 
+     for info in devices {
++        // Exclude Linux root hubs and every controller except the Pi Type-C DWC2.
++        if !on_role_switched_controller(info.sysfs_path()) || info.device_address()==1 {
++            continue;
++        }
+         let key = format!(
+             "{}-{}:{:04x}:{:04x}",
+             info.busnum(),
+@@ -158,20 +165,19 @@
+             info.vendor_id(),
+             info.product_id()
+         );
+-        if seen.insert(key) {
++        let fresh=seen.insert(key);
++        if fresh {
++            let count=info.interfaces().count();
++            let vendor=info.interfaces().any(|i|i.class()==CLASS_VENDOR);
++            let ncm=info.interfaces().any(|i|i.class()==CLASS_CDC_COMM && i.subclass()==CDC_SUBCLASS_NCM);
++            crate::pibox::event("usb","usb_peer",serde_json::json!({
++                "count":count,"type":info.class(),"ready":vendor as u8,"online":ncm as u8
++            }));
+             debug!(
+                 "usb-host: NEW device (t+{} ms): {}",
+                 crate::debug::elapsed_ms(),
+                 describe_device(&info)
+             );
+-        }
+-
+-        // Only the port we just switched to host mode can carry the car. Any
+-        // other bus may hold a device that also has a vendor bulk pair (the
+-        // ASRMicro 4G stick 1286:4e31 on usb3 matched and was claimed as "the
+-        // car", 2 ms after the switch, on every run of the 2026-09-29 drive).
+-        if !on_role_switched_controller(info.sysfs_path()) {
+-            continue;
+         }
+ 
+         // Cheap pre-filter on the cached interface list: must expose a vendor
+@@ -183,16 +189,23 @@
+         }
+ 
+         match inspect_device(&info).await {
+-            Ok(Some(car)) => return Ok(Some(car)),
+-            Ok(None) => debug!("usb-host: vendor-bearing device did not resolve iAP2 endpoints, skipping"),
+-            Err(e) => warn!("usb-host: failed to inspect candidate: {e:#}"),
++            Ok(Some(car)) => {
++                crate::pibox::event("usb","usb_bulk",serde_json::json!({
++                    "ready":1,"channel":car.iap2_interface,"type":car.iap2_alt,
++                    "online":car.ncm_interface.is_some() as u8
++                }));
++                return Ok(Some(car));
++            }
++            Ok(None) if fresh => crate::pibox::event("usb","usb_bulk",serde_json::json!({"ready":0,"code":1})),
++            Err(_) if fresh => crate::pibox::event("usb","usb_bulk",serde_json::json!({"ready":0,"code":2})),
++            _ => {},
+         }
+     }
+     Ok(None)
+ }
+ 
+ /// True when `sysfs` is a device below the role-switched dwc3 controller
+-/// (`/sys/devices/platform/fc000000.usb/xhci-hcd.N.auto/usbX/...`).
++/// (`/sys/devices/platform/1000480000.usb/xhci-hcd.N.auto/usbX/...`).
+ fn on_role_switched_controller(sysfs: &Path) -> bool {
+     sysfs
+         .components()
+@@ -611,11 +624,11 @@
+     #[test]
+     fn only_the_role_switched_port_can_be_the_car() {
+         // Where the car enumerated in every archived run.
+-        let car = Path::new("/sys/devices/platform/fc000000.usb/xhci-hcd.8.auto/usb7/7-1");
++        let car = Path::new("/sys/devices/platform/axi/1000480000.usb/usb1/1-1");
+         // The 4G stick that was claimed as the car on 2026-09-29.
+-        let stick = Path::new("/sys/devices/platform/fc880000.usb/usb3/3-1");
++        let stick = Path::new("/sys/devices/platform/axi/1000120000.pcie/1f00200000.usb/xhci-hcd.0/usb3/3-1");
+         // A look-alike controller name must not match as a substring.
+-        let lookalike = Path::new("/sys/devices/platform/fc000000.usb2/usb9/9-1");
++        let lookalike = Path::new("/sys/devices/platform/1000480000.usb2/usb9/9-1");
+         assert!(on_role_switched_controller(car));
+         assert!(!on_role_switched_controller(stick));
+         assert!(!on_role_switched_controller(lookalike));

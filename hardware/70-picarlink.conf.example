@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: 0BSD
+# For dedicated boards only. Keep management on Ethernet.
+[keyfile]
+unmanaged-devices=driver:cdc_ncm;driver:cdc_ether;interface-name:wlan0

@@ -1,0 +1,226 @@
+--- a/carplay/src/iap2/mod.rs
++++ b/carplay/src/iap2/mod.rs
+@@ -1,3 +1,5 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! iAP2 protocol stack — **Device side** (we impersonate the iPhone; the car is
+ //! the Accessory), running over a generic async byte transport.
+ //!
+@@ -155,35 +157,54 @@
+         observer: &mut O,
+     ) -> Result<SessionReady> {
+         device_state("Negotiating", "waiting for the accessory SYN");
++        crate::pibox::event("usb","iap",serde_json::json!({"stage":60}));
+         self.negotiate()
+             .await
+-            .inspect_err(|e| device_state("Failed", &format!("link negotiation: {e}")))?;
++            .inspect_err(|e| device_state("Failed", &format!("link negotiation: {e}"))).inspect_err(|_| crate::pibox::event("usb","failure",serde_json::json!({"stage":60})))?;
+         let control_session_id = self.link.control_session_id();
+         observer.on_link_established(control_session_id).await;
+ 
+         device_state("Identifying", &format!("control session 0x{control_session_id:02X}"));
++        crate::pibox::event("usb","iap",serde_json::json!({"stage":61}));
+         let identification = timeout(IDENTIFICATION_TIMEOUT, self.identify())
+             .await
+             .map_err(|_| Iap2Error::Timeout)
+             .and_then(|r| r)
+             .inspect_err(|e| {
+                 device_state("Failed", &format!("identification (budget {IDENTIFICATION_TIMEOUT:?}): {e}"))
+-            })?;
++            }).inspect_err(|_| crate::pibox::event("usb","failure",serde_json::json!({"stage":61})))?;
+         observer.on_identification(&identification).await;
+-        // Publish who the head unit is (/var/lib/rascar/headunit.json). Off the
+-        // async thread; observes only, sends nothing.
+-        crate::headunit::record_identification(&identification);
++        // Accessory declarations travel from IVI to Pi. Record booleans only.
++        let ea_baidu = identification.raw_params.iter().any(|(id, data)| {
++            *id == 10 && control::sub_params(data).iter().any(|(sub, value)| {
++                *sub == 1 && control::nul_string(value) == "com.baidu.CarLifeVehicleProtocol"
++            })
++        });
++        let rx = identification.declared_ids(control::PARAM_MESSAGES_RECEIVED_FROM_DEVICE);
++        crate::pibox::event("usb","iap",serde_json::json!({
++            "stage":66, "active":ea_baidu as u8,
++            "count":rx.as_ref().map_or(0, Vec::len),
++            "ready":rx.as_ref().is_some_and(|ids| ids.contains(&0x4e0e)) as u8,
++            "online":rx.as_ref().is_some_and(|ids| ids.contains(&0x4300)) as u8
++        }));
++        if let Some(ids)=identification.declared_ids(control::PARAM_MESSAGES_SENT_BY_ACCESSORY) {
++            crate::pibox::event("usb","input_mode",serde_json::json!({
++                "channel":1,"ready":ids.contains(&0x6800) as u8,"online":ids.contains(&0x6802) as u8
++            }));
++        }
+ 
+         device_state("Authenticating", "requesting the accessory certificate");
++        crate::pibox::event("usb","iap",serde_json::json!({"stage":62}));
+         let certificate = timeout(AUTHENTICATION_TIMEOUT, self.authenticate(challenge))
+             .await
+             .map_err(|_| Iap2Error::Timeout)
+             .and_then(|r| r)
+             .inspect_err(|e| {
+                 device_state("Failed", &format!("authentication (budget {AUTHENTICATION_TIMEOUT:?}): {e}"))
+-            })?;
++            }).inspect_err(|_| crate::pibox::event("usb","failure",serde_json::json!({"stage":62})))?;
+         observer.on_certificate(&certificate).await;
+         device_state("Ready", "authentication accepted");
++        crate::pibox::event("usb","iap",serde_json::json!({"stage":63}));
+ 
+         identification.log_declared_messages();
+         self.identification = Some(identification.clone());
+@@ -231,17 +252,7 @@
+         // device notifications the Jaguar declares it expects (0x1D01 param 0x0007
+         // want-list: 4E09 4E0A 4E0B 4E04) and that a real iPhone pushes unsolicited
+         // after identification — we previously sent only 4E09.
+-        // GPGSV (per-satellite SNR) — A/B knob RASCAR_IAP2_GPGSV, default ON
+-        // because the Jaguar declares it (LocationInformationComponent sub-id 19).
+-        // Off sends the exact 0xFFFA of every session before it.
+-        let gpgsv = crate::debug::env_flag("RASCAR_IAP2_GPGSV", true);
+-        let location_params = control::start_location_information_params(self.identification.as_ref(), gpgsv);
+-        info!(
+-            "iAP2 location: car offers [{}], requesting params {:?} (RASCAR_IAP2_GPGSV={})",
+-            self.identification.as_ref().map(|i| i.location_sentences().join(" ")).unwrap_or_default(),
+-            location_params.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+-            if gpgsv { "on" } else { "off" }
+-        );
++
+         let unix_secs = std::time::SystemTime::now()
+             .duration_since(std::time::UNIX_EPOCH)
+             .map(|d| d.as_secs())
+@@ -288,10 +299,7 @@
+             // logged and ignored, not fatal. There is no dedicated env switch for it; like
+             // every message it is subject to the RASCAR_IAP2_GATE declaration check.
+             (0x4E0E, control::device_transport_identifier_params(), "DeviceTransportIdentifierNotification"),
+-            // StartLocationInformation (0xFFFA): one empty flag per sentence type.
+-            // GGA/RMC/PASCD always; GPGSV only when declared by the car and
+-            // RASCAR_IAP2_GPGSV is on — see `start_location_information_params`.
+-            (0xFFFA, location_params, "StartLocationInformation"),
++
+         ] {
+             // A post-auth message with no parameters is one we deliberately
+             // skipped (currently only 0x4E0D when its knob is off). Every message
+@@ -304,35 +312,6 @@
+             if let Err(e) = self.send_control(session_id, mid, &params).await {
+                 warn!("iAP2: failed to send post-auth {what} (0x{mid:04X}): {e}");
+             }
+-        }
+-
+-        // StopLocationInformation (0xFFFC): only sent with RASCAR_IAP2_KEEP_LOCATION=0.
+-        //
+-        // We used to cancel the location subscription in the same breath as opening
+-        // it, which no phone does, so 2026-09-21 the Stop was removed. Measured at
+-        // the car afterwards (boot-20260921-191924): the Jaguar then streams
+-        // `0xFFFB LocationInformation` at us — and those three messages are the LAST
+-        // thing it ever sends before going silent and dropping the USB device:
+-        //
+-        //     3.4027  0xFFFB LocationInformation
+-        //     3.4080  0xFFFB LocationInformation
+-        //     3.4134  0xFFFB LocationInformation
+-        //     (silence; our next packet is never ACKed; device gone)
+-        //
+-        // Device lifetime also moved the wrong way, 6293-6630 ms before the change
+-        // to 5484-6157 ms after it. That is suggestive, not conclusive — the run
+-        // also changed in other ways — so the Stop is kept as a KNOB. The default
+-        // leaves the subscription OPEN, because the car's GPS stream is consumed
+-        // (car GPS over iAP2); RASCAR_IAP2_KEEP_LOCATION=0 sends the Stop again.
+-        if !crate::debug::env_flag("RASCAR_IAP2_KEEP_LOCATION", true) {
+-            if let Err(e) = self.send_control(session_id, 0xFFFC, &[]).await {
+-                warn!("iAP2: failed to send post-auth StopLocationInformation: {e}");
+-            }
+-        } else {
+-            info!(
+-                "iAP2: leaving the location subscription OPEN (default; RASCAR_IAP2_KEEP_LOCATION=0 stops it) — \
+-                 the car will stream 0xFFFB LocationInformation at us"
+-            );
+         }
+ 
+         // Heartbeat interval. Measured at the Jaguar: after auth it subscribes to
+@@ -384,6 +363,7 @@
+         // Set by StopNowPlayingUpdates (0x5002): from then on no 0x5001 at all,
+         // the heartbeat included, until the car subscribes again.
+         let mut np_stopped = false;
++        let mut wired_keys=crate::ivi::WiredKeys::default();
+ 
+         loop {
+             let now = tokio::time::Instant::now();
+@@ -538,32 +518,19 @@
+                             control::msg_name(msg.msg_id),
+                             msg.params.len()
+                         );
+-                        control::trace_received(session_id, &msg);
+-
+-                        // The car's own GPS, arriving as one NMEA sentence per
+-                        // 0xFFFB. We used to ACK these and throw them away. Sink
+-                        // them so the dashboard can use the vehicle's fix — which
+-                        // is better than a bare receiver, being already fused with
+-                        // wheel speed, so it survives tunnels and car parks.
+-                        if msg.msg_id == 0xFFFB {
+-                            match control::location_nmea(&msg) {
+-                                Some(s) if control::nmea_checksum_ok(s) => {
+-                                    // GSV comes in ~3 parts a second and is already
+-                                    // in car-gps.nmea: at INFO it would triple the
+-                                    // journal shipped over 4G for no diagnostic gain.
+-                                    if s.contains("GSV,") {
+-                                        debug!("car GPS: {s}");
+-                                    } else {
+-                                        info!("car GPS: {s}");
+-                                    }
+-                                    crate::iap2::sink_car_nmea(s);
+-                                    crate::gps_clock::on_car_nmea(s);
++
++                        if matches!(msg.msg_id,0x6800 | 0x6802 | 0x6803) {
++                            let edges=wired_keys.receive(&msg);
++                            if msg.msg_id==0x6802 {
++                                crate::pibox::event("usb","input_report",serde_json::json!({
++                                    "type":5,"channel":1,"ready":edges.is_some() as u8,
++                                    "bytes":msg.param(1).map_or(0,|b|b.len())
++                                }));
++                                if let Some(edges)=edges {
++                                    crate::airplay::carplay_session::handle_key_edges(1,&edges);
+                                 }
+-                                Some(s) => warn!("car GPS: BAD NMEA checksum, dropped: {s}"),
+-                                None => {}
+                             }
+                         }
+-
+                         // Answer the car's control subscriptions. Leaving
+                         // StartNowPlayingUpdates (0x5000) and StartPowerUpdates
+                         // (0xAE00) unanswered is what made the Jaguar tear down USB
+@@ -579,8 +546,10 @@
+                         // here only while nothing has been flushed — that still covers
+                         // a car that leads with 0xAE03.
+                         if msg.msg_id == 0xAE03 {
+-                            // The car's USB power budget for us -> headunit.json.
+-                            crate::headunit::record_power_source(&msg);
++                            if let Some(raw) = msg.param(0x0000).filter(|v| v.len()==2) {
++                                let ma=u16::from_be_bytes([raw[0],raw[1]]);
++                                crate::pibox::event("usb","power",serde_json::json!({"ma":ma}));
++                            }
+                         }
+                         let reply_to = match msg.msg_id {
+                             0xAE03 if !power_flushed => 0xAE00,
+@@ -1034,25 +1003,3 @@
+         acc.await.unwrap();
+     }
+ }
+-
+-/// Where the car's NMEA sentences are published for the rest of the system.
+-///
+-/// A plain append-only file rather than a socket: `rascar-app` already polls a
+-/// GPS source, a file survives either process restarting independently, and the
+-/// same file doubles as a capture of the car's GPS feed. Overridable with
+-/// `RASCAR_CAR_GPS_PATH`; best-effort, because losing a fix must never disturb
+-/// the CarPlay session.
+-pub fn sink_car_nmea(sentence: &str) {
+-    use std::io::Write;
+-    let path = std::env::var("RASCAR_CAR_GPS_PATH")
+-        .unwrap_or_else(|_| "/var/lib/rascar-debug/car-gps.nmea".to_string());
+-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+-    match opened {
+-        Ok(mut f) => {
+-            if let Err(e) = writeln!(f, "{sentence}") {
+-                debug!("car GPS: could not write {path}: {e}");
+-            }
+-        }
+-        Err(e) => debug!("car GPS: could not open {path}: {e}"),
+-    }
+-}

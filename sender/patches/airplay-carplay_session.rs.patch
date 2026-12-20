@@ -1,0 +1,1010 @@
+--- a/carplay/src/airplay/carplay_session.rs
++++ b/carplay/src/airplay/carplay_session.rs
+@@ -1,3 +1,5 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! Phase 4/5 — **wired CarPlay screen-streaming session (legacy path).**
+ //!
+ //! This is the CarPlay counterpart to the AppleTV/FairPlay [`super::run`] path.
+@@ -68,11 +70,11 @@
+ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+ use crate::host::AirPlayEndpoint;
+-use crate::stream::audio::AudioCapture;
++use crate::pibox;
+ use crate::stream::crypto::VideoCipher;
+-use crate::stream::input::{map_coords, InputInjector, TouchAction};
+-use crate::stream::render;
+-use crate::stream::video::{is_first_slice, nal_type, NalParser, VideoEncoder, VideoSettings};
++#[cfg(test)] use crate::stream::input::map_coords;
++use serde_json::json;
++use crate::stream::video::{is_first_slice, nal_type};
+ 
+ /// Shared RTSP control client: the handshake owns it directly, then it is wrapped
+ /// so the `/feedback` keep-alive, the event responder's triggers, and the final
+@@ -607,6 +609,7 @@
+ /// Read/Write key roles are INVERTED vs the control channel: we DECRYPT the car's
+ /// frames with the "Events-Write" key and ENCRYPT our replies with "Events-Read"
+ /// (verified against catplay `create_chacha_ciphers(Events, server=true)`).
++#[derive(Clone)]
+ struct EventCrypto {
+     rx_key: [u8; 32], // decrypt car -> us  (Events-Write-Encryption-Key)
+     tx_key: [u8; 32], // encrypt us -> car  (Events-Read-Encryption-Key)
+@@ -630,7 +633,7 @@
+ /// Append more request plaintext into `buf`, reading one HAP frame when the
+ /// channel is encrypted or a raw chunk otherwise. Returns `false` on clean EOF.
+ async fn event_fill(
+-    conn: &mut TcpStream,
++    conn: &mut tokio::net::tcp::OwnedReadHalf,
+     buf: &mut Vec<u8>,
+     crypto: &mut Option<EventCrypto>,
+ ) -> Result<bool> {
+@@ -672,7 +675,7 @@
+ /// Read one full RTSP request (header block + Content-Length body) from `conn`,
+ /// carrying surplus bytes in `buf`. Returns `Ok(None)` on clean EOF.
+ async fn read_event_request(
+-    conn: &mut TcpStream,
++    conn: &mut tokio::net::tcp::OwnedReadHalf,
+     buf: &mut Vec<u8>,
+     crypto: &mut Option<EventCrypto>,
+ ) -> Result<Option<EventRequest>> {
+@@ -731,7 +734,7 @@
+ 
+ /// Write an RTSP `200 OK` reply, optionally with a binary-plist body.
+ async fn reply_event_ok(
+-    conn: &mut TcpStream,
++    conn: &mut OwnedWriteHalf,
+     cseq: Option<i64>,
+     body: Option<&[u8]>,
+     crypto: &mut Option<EventCrypto>,
+@@ -740,7 +743,7 @@
+     if let Some(n) = cseq {
+         head.push_str(&format!("CSeq: {n}\r\n"));
+     }
+-    let mut out = match body {
++    let out = match body {
+         Some(b) if !b.is_empty() => {
+             head.push_str(&format!("Content-Type: {PLIST_CT}\r\n"));
+             head.push_str(&format!("Content-Length: {}\r\n\r\n", b.len()));
+@@ -754,7 +757,10 @@
+         }
+     };
+     // On a paired session the reply must be HAP-framed with the Events-Read key,
+-    // chunked at 1024 bytes like the control channel.
++    write_event(conn, out, crypto).await
++}
++
++async fn write_event(conn: &mut OwnedWriteHalf, mut out: Vec<u8>, crypto: &mut Option<EventCrypto>) -> Result<()> {
+     if let Some(c) = crypto.as_mut() {
+         let cipher = ChaCha20Poly1305::new_from_slice(&c.tx_key).expect("32-byte key");
+         let mut framed = Vec::with_capacity(out.len() + 32);
+@@ -813,12 +819,10 @@
+ /// AirPlayReceiverSession.c:5420 `kAirPlayKey_UUID`). The Jaguar sends the
+ /// device's `/info` uuid string.
+ fn command_hid_uuid(body: &[u8]) -> Option<String> {
+-    bplist::from_bytes(body)
+-        .ok()?
+-        .as_dictionary()?
+-        .get("uuid")?
+-        .as_string()
+-        .map(str::to_string)
++    let value = bplist::from_bytes(body).ok()?;
++    let d = value.as_dictionary()?;
++    let u = d.get("uuid").or_else(|| d.get("hidDeviceUUID"))?;
++    u.as_string().map(str::to_owned).or_else(|| plist_int(u).map(|n| n.to_string()))
+ }
+ 
+ /// Where one `hidSendReport` goes.
+@@ -846,7 +850,35 @@
+ ) -> HidRoute {
+     let device = uuid.and_then(|u| devices.iter().find(|d| d.uuid == u));
+     match device {
+-        Some(d) if d.is_touch() => parse_hid_touch(report).map_or(HidRoute::Unknown, HidRoute::Touch),
++        Some(d) if d.is_touch() => {
++            let layout = &d.layout;
++            let (id, data) = if layout.uses_report_ids {
++                let Some((&id, raw)) = report.split_first() else { return HidRoute::Unknown };
++                (id,raw)
++            } else {(0,report)};
++            let (mut x, mut y, mut down) = (None, None, None);
++            for f in layout.fields.iter().filter(|f| f.report_id == id && !f.constant) {
++                for (i,u) in f.usages.iter().take(f.count as usize).enumerate() {
++                    let Some(val) = hid::read_bits(data, f.bit_offset + i * f.size as usize, f.size) else {
++                        continue;
++                    };
++                    let span = i64::from(f.logical_max) - i64::from(f.logical_min);
++                    let norm = if span > 0 {
++                        (((val as i64 - f.logical_min as i64) * 32767 + span/2) / span).clamp(0,32767) as u16
++                    } else { val.min(32767) as u16 };
++                    match (hid::usage_page(*u), hid::usage_id(*u)) {
++                        (1,0x30) if x.is_none() => x = Some(norm),
++                        (1,0x31) if y.is_none() => y = Some(norm),
++                        (0x0d,0x42) if down.is_none() => down = Some(val != 0),
++                        _ => {}
++                    }
++                }
++            }
++            match (x,y,down) {
++                (Some(x),Some(y),Some(down)) => HidRoute::Touch(HidTouch{down,x,y}),
++                _ => parse_hid_touch(data).map_or(HidRoute::Unknown,HidRoute::Touch),
++            }
++        },
+         Some(d) => match hid::pressed_usages(&d.layout, report) {
+             Some(pressed) => HidRoute::Keys(keys.update(&d.uuid, &pressed, now)),
+             None => HidRoute::Unknown,
+@@ -862,37 +894,19 @@
+ /// phone (hypothesis, consistent with catplay forwarding every hidSendReport
+ /// unconditionally, `c2a/proxy_rpc/car_manager.rs:506-520`). Who holds
+ /// MainAudio is logged with each press so a drive can confirm it.
+-fn handle_key_edges(device: &str, uuid: &str, report: &[u8], edges: &[hid::KeyEdge]) {
+-    if edges.is_empty() {
+-        info!("car key: {device} uuid={uuid} report={} → no change", hex::encode(report));
+-    }
++pub(crate) fn handle_key_edges(channel:u8, edges: &[hid::KeyEdge]) {
++    if screen_with_car() || accessory_borrows(RESOURCE_MAIN_SCREEN) { return; }
+     for edge in edges {
+-        match edge {
+-            hid::KeyEdge::Down(u) => match hid::CarKey::from_usage(*u) {
+-                Some(k) => {
+-                    let sent = crate::stream::carkeys::send(k);
+-                    info!(
+-                        "car key: {device} uuid={uuid} report={} → press {} → dashboard '{}'{} (car borrows audio={})",
+-                        hex::encode(report),
+-                        hid::usage_name(*u),
+-                        k.wire_name(),
+-                        if sent { "" } else { " — send to rascar-app FAILED" },
+-                        accessory_borrows(RESOURCE_MAIN_AUDIO),
+-                    );
+-                }
+-                None => info!(
+-                    "car key: {device} uuid={uuid} report={} → press {} (no dashboard action)",
+-                    hex::encode(report),
+-                    hid::usage_name(*u),
+-                ),
+-            },
+-            hid::KeyEdge::Up(u, held) => info!(
+-                "car key: {device} uuid={uuid} report={} → release {} (held {} ms)",
+-                hex::encode(report),
+-                hid::usage_name(*u),
+-                held.map_or(0, |d| d.as_millis()),
+-            ),
+-        }
++        let hid::KeyEdge::Down(u) = edge else { continue };
++        let code = match (hid::usage_page(*u),hid::usage_id(*u)) {
++            (0x0c,0xb0) => 126, (0x0c,0xb1) => 127, (0x0c,0xcd) => 85,
++            (0x0c,0xb5) => 87, (0x0c,0xb6) => 88, (0x0c,0xb7) => 86,
++            (0x0c,0x224) | (7,0x29) => 4, (0x0c,0x223) => 8103,
++            (7,0x28) => 66, (7,0x4f) => 22, (7,0x50) => 21,
++            (7,0x51) => 20, (7,0x52) => 19,
++            _ => {pibox::event("car","input_unmapped",json!({"type":2,"channel":channel})); continue}
++        };
++        pibox::key(code,channel);
+     }
+ }
+ 
+@@ -900,15 +914,36 @@
+ /// commands the streaming loop cares about (requestUI, changeModes, forceKeyFrame,
+ /// hidSendReport). Robust to unknown/undecodable commands — they still get a 200.
+ async fn run_event_responder(
+-    mut conn: TcpStream,
++    conn: TcpStream,
+     mut crypto: Option<EventCrypto>,
+     requestui: Arc<Notify>,
+     touch_tx: mpsc::UnboundedSender<HidTouch>,
+     force_kf: Arc<AtomicBool>,
+     modes_dirty: Arc<Notify>,
+     hid_devices: Vec<hid::HidDevice>,
++    mut arm: tokio::sync::oneshot::Receiver<()>,
++    display: (u32,u32),
+ ) {
+-    let mut key_tracker = hid::KeyTracker::default();
++    let (mut reader,mut writer)=conn.into_split();
++    let mut rx_crypto=crypto.clone();
++    let mut armed=false;
++    let mut key_tracker=hid::KeyTracker::default();
++    let mut touch_space=crate::ivi::TouchSpace::default();
++    for d in hid_devices.iter().take(32) {
++        let mut bounds=[0,0];
++        for field in &d.layout.fields {
++            for u in &field.usages {
++                if hid::usage_page(*u)==1 && matches!(hid::usage_id(*u),0x30|0x31) {
++                    bounds[usize::from(hid::usage_id(*u)-0x30)]=field.logical_max;
++                }
++            }
++        }
++        let kind=if d.is_touch() {1} else if d.layout.application.map(hid::usage_page)==Some(hid::PAGE_CONSUMER) {2} else {3};
++        pibox::event("car","input_layout",json!({
++            "type":kind,"channel":0,"count":d.layout.fields.len(),"width":bounds[0],"height":bounds[1],
++            "active":d.layout.uses_report_ids as u8
++        }));
++    }
+     if crypto.is_some() {
+         info!("event channel: HAP-encrypted (paired session, Events keys)");
+     }
+@@ -918,7 +953,37 @@
+     // the car's disagree. Before that, a requestUI is the start-up "ready".
+     let mut car_changed_modes = false;
+     loop {
+-        let req = match read_event_request(&mut conn, &mut buf, &mut crypto).await {
++        // Keep the same read future alive while sending input-mode commands.
++        // A partial HAP record must not be cancelled and restarted.
++        let received = {
++            let incoming=read_event_request(&mut reader,&mut buf,&mut rx_crypto);
++            tokio::pin!(incoming);
++            loop {
++                tokio::select! {
++                    result = &mut incoming => break result,
++                    signal = &mut arm, if !armed => {
++                        armed=true;
++                        if signal.is_err() { return; }
++                        let mut count=0;
++                        for (index,device) in hid_devices.iter().take(32).enumerate() {
++                            let mut params=plist::Dictionary::new();
++                            params.insert("hidInputMode".into(),0i64.into());
++                            params.insert("uuid".into(),device.uuid.clone().into());
++                            let mut command=plist::Dictionary::new();
++                            command.insert("type".into(),"hidSetInputMode".into());
++                            command.insert("params".into(),params.into());
++                            let Ok(body)=bplist::to_bytes(&bplist::Value::Dictionary(command)) else { continue };
++                            let mut out=format!("POST /command RTSP/1.0\r\nContent-Type: {PLIST_CT}\r\nContent-Length: {}\r\nCSeq: {}\r\n\r\n",body.len(),20001+index).into_bytes();
++                            out.extend_from_slice(&body);
++                            if write_event(&mut writer,out,&mut crypto).await.is_err() { return; }
++                            count+=1;
++                        }
++                        pibox::event("car","input_mode",json!({"count":count}));
++                    }
++                }
++            }
++        };
++        let req = match received {
+             Ok(Some(r)) => r,
+             Ok(None) => {
+                 info!("event channel: closed by car (EOF)");
+@@ -930,9 +995,16 @@
+             }
+         };
+ 
++        if req.method.starts_with("RTSP/") || req.method.starts_with("HTTP/") {
++            // Never answer a reply on the full-duplex event connection.
++            if matches!(req.cseq, Some(20001..=20032)) {
++                pibox::event("car","input_ack",json!({"code":req.path.parse::<u16>().unwrap_or(0)}));
++            }
++            continue;
++        }
+         if req.method != "POST" || req.path != "/command" {
+             // Anything else still gets acked so a strict car does not stall.
+-            let _ = reply_event_ok(&mut conn, req.cseq, None, &mut crypto).await;
++            let _ = reply_event_ok(&mut writer, req.cseq, None, &mut crypto).await;
+             continue;
+         }
+ 
+@@ -1003,32 +1075,43 @@
+                 };
+             }
+             Some("forceKeyFrame") => {
++                pibox::event("car","keyframe",json!({}));
+                 debug!("event: forceKeyFrame");
+                 force_kf.store(true, Ordering::Relaxed);
+             }
+             Some("hidSendReport") => {
+                 let report = command_hid_report(&req.body).unwrap_or_default();
+                 let uuid = command_hid_uuid(&req.body);
+-                let uuid_s = uuid.as_deref().unwrap_or("<none>");
+-                let device = uuid
+-                    .as_deref()
+-                    .and_then(|u| hid_devices.iter().find(|d| d.uuid == u))
+-                    .map_or("unknown device", |d| d.name.as_str());
+-                match route_hid_report(&hid_devices, &mut key_tracker, uuid.as_deref(), &report, Instant::now()) {
+-                    HidRoute::Touch(t) => {
+-                        if screen_with_car() {
++                let mut device=uuid.as_deref().and_then(|u|hid_devices.iter().find(|d|d.uuid==u));
++                if device.is_none() && uuid.is_none() && report.len()<5 {
++                    let mut candidates=hid_devices.iter().filter(|d| !d.is_touch());
++                    if let (Some(d),None)=(candidates.next(),candidates.next()) {
++                        if d.layout.application.map(hid::usage_page)==Some(hid::PAGE_CONSUMER) {
++                            device=Some(d);
++                        }
++                    }
++                }
++                let route=route_hid_report(&hid_devices,&mut key_tracker,device.map(|d|d.uuid.as_str()),&report,Instant::now());
++                match route {
++
++                    HidRoute::Touch(mut t) => {
++                        if screen_with_car() || accessory_borrows(RESOURCE_MAIN_SCREEN) {
++                            pibox::event("car","input_drop",json!({"type":5}));
+                             // The car's own UI is on screen: a touch there is not ours.
+                             debug!("event: touch while the car owns the screen — ignored");
+                         } else {
+-                            let _ = touch_tx.send(t);
++                            (t.x,t.y)=touch_space.position(display,t.down,&report,(t.x,t.y),device);
++                            let _=touch_tx.send(t);
+                         }
+                     }
+-                    HidRoute::Keys(edges) => handle_key_edges(device, uuid_s, &report, &edges),
+-                    HidRoute::Unknown => info!(
+-                        "car HID: unmapped report from {device} uuid={uuid_s} report={} ({} B) — not acted on",
+-                        hex::encode(&report),
+-                        report.len()
+-                    ),
++                    HidRoute::Keys(edges) => {
++                        pibox::event("car","input_report",json!({
++                            "type":5,"channel":0,"bytes":report.len(),"count":edges.len()
++                        }));
++                        handle_key_edges(0,&edges);
++                    },
++                    HidRoute::Unknown => pibox::event("car","input_unmapped",json!({"type":1,"bytes":report.len()})),
++
+                 }
+             }
+             // The voice / Siri button (Apple AirPlayCommon.h:668, `siriAction`
+@@ -1041,7 +1124,7 @@
+             None => debug!("event: undecodable command body ({}B, acked)", req.body.len()),
+         }
+ 
+-        if let Err(e) = reply_event_ok(&mut conn, req.cseq, reply_body.as_deref(), &mut crypto).await {
++        if let Err(e) = reply_event_ok(&mut writer, req.cseq, reply_body.as_deref(), &mut crypto).await {
+             warn!("event channel: reply failed: {e:#} — stopping responder");
+             break;
+         }
+@@ -1061,37 +1144,17 @@
+ /// range 0..32767, independent of the 1200x512 panel. Scaling from the display
+ /// size instead clamped every touch to the bottom-right dashboard pixel.
+ const HID_TOUCH_LOGICAL: (u32, u32) = (32768, 32768);
+-
+-/// Consume parsed touch events, derive Press/Drag/Release from the touch-down
+-/// transition, map car coords → dashboard coords, and inject via [`InputInjector`].
+-fn spawn_touch_injector(
+-    mut touch_rx: mpsc::UnboundedReceiver<HidTouch>,
+-    car_res: (u32, u32),
+-    dash_res: (u32, u32),
+-    display: String,
+-) -> tokio::task::JoinHandle<()> {
++fn spawn_touch_forwarder(mut rx: mpsc::UnboundedReceiver<HidTouch>) -> tokio::task::JoinHandle<()> {
+     tokio::spawn(async move {
+-        let mut injector = InputInjector::new(&display, dash_res.0, dash_res.1);
+-        if let Err(e) = injector.setup() {
+-            warn!("touch: injector setup failed ({e:#}) — touch disabled for this session");
+-            // Still drain the channel so the sender never backpressures.
+-            while touch_rx.recv().await.is_some() {}
+-            return;
+-        }
+-        let mut was_down = false;
+-        while let Some(t) = touch_rx.recv().await {
+-            let action = match (was_down, t.down) {
+-                (false, true) => TouchAction::Press,
+-                (true, true) => TouchAction::Drag,
+-                (true, false) => TouchAction::Release,
+-                (false, false) => continue, // spurious up-while-up
++        let mut pressed = false;
++        while let Some(t) = rx.recv().await {
++            let action = match (pressed,t.down) {
++                (false,true) => 0, (true,false) => 1, (true,true) => 2, _ => continue,
+             };
+-            was_down = t.down;
+-            let (mx, my) = map_coords(t.x as u32, t.y as u32, car_res, dash_res);
+-            debug!("touch {action:?} car=({},{}) → dash=({mx},{my})", t.x, t.y);
+-            injector.inject_touch(action, mx, my, 0);
+-        }
+-        info!("touch: event source closed — stopping injector");
++            pressed = t.down;
++            pibox::touch(action,t.x,t.y);
++        }
++        if pressed { pibox::touch(1,0,0); }
+     })
+ }
+ 
+@@ -1219,6 +1282,7 @@
+     let stream_body = build_stream_setup(stream_connection_id, display_uuid).context("marshal screen SETUP plist")?;
+     let resp = rtsp.request("SETUP", "/", PLIST_CT, &stream_body, &Vec::new()).await.context("SETUP / (screen)")?;
+     if !resp.is_success() {
++        pibox::event("car","failure",json!({"stage":70,"code":resp.status}));
+         bail!("← SETUP screen REJECTED: HTTP {}", resp.status);
+     }
+     let stream_reply = bplist::from_bytes(&resp.body).context("parse screen SETUP reply plist")?;
+@@ -1305,7 +1369,8 @@
+     arr.iter()
+         .filter_map(|e| {
+             let d = e.as_dictionary()?;
+-            let uuid = d.get("uuid")?.as_string()?.to_string();
++            let id = d.get("uuid")?;
++            let uuid = id.as_string().map(str::to_owned).or_else(|| plist_int(id).map(|n| n.to_string()))?;
+             let name = d.get("name").and_then(|n| n.as_string()).unwrap_or("").to_string();
+             let desc = d.get("hidDescriptor").and_then(|x| x.as_data()).unwrap_or(&[]);
+             Some(hid::HidDevice { uuid, name, layout: hid::parse_descriptor(desc) })
+@@ -1816,6 +1881,7 @@
+         match tokio::net::UdpSocket::bind(ubind).await {
+             Ok(s) => Some(s),
+             Err(e) => {
++        pibox::event("audio","failure",json!({"stage":77}));
+                 warn!("audio: {what} bind failed: {e:#} — audio disabled");
+                 None
+             }
+@@ -1831,6 +1897,7 @@
+     let body = match build_audio_setup(scid, our_control_port, mode, mic_port) {
+         Ok(b) => b,
+         Err(e) => {
++        pibox::event("audio","failure",json!({"stage":78}));
+             warn!("audio: marshal SETUP failed: {e:#} — audio disabled");
+             return None;
+         }
+@@ -1857,6 +1924,7 @@
+     let resp = match resp {
+         Ok(Ok(r)) => r,
+         Ok(Err(e)) => {
++        pibox::event("audio","failure",json!({"stage":79}));
+             warn!("audio: SETUP request failed: {e:#} — audio disabled");
+             return None;
+         }
+@@ -1872,6 +1940,7 @@
+                     break r;
+                 }
+                 if tokio::time::Instant::now() >= deadline {
++        pibox::event("audio","failure",json!({"stage":80}));
+                     warn!("audio: SETUP still unanswered after {AUDIO_SETUP_LATE_WAIT:?} more — audio disabled");
+                     return None;
+                 }
+@@ -1880,18 +1949,21 @@
+         }
+     };
+     if !resp.is_success() {
++        pibox::event("audio","failure",json!({"stage":76,"code":resp.status}));
+         warn!("audio: SETUP REJECTED HTTP {} — continuing without audio", resp.status);
+         return None;
+     }
+     let reply = match bplist::from_bytes(&resp.body) {
+         Ok(v) => v,
+         Err(e) => {
++        pibox::event("audio","failure",json!({"stage":81}));
+             warn!("audio: SETUP reply not a plist: {e:#} — audio disabled");
+             return None;
+         }
+     };
+     let (data_port, control_port) = extract_audio_ports(&reply, AUDIO_STREAM_TYPE_MAIN);
+     let Some(data_port) = data_port else {
++        pibox::event("audio","failure",json!({"stage":82}));
+         warn!("audio: SETUP reply carried no type-100 dataPort — audio disabled");
+         return None;
+     };
+@@ -2169,108 +2241,88 @@
+ /// watchdog appears to require it. Every payload is framed + encrypted by
+ /// `cipher` to match the session encryption.
+ async fn run_audio_rtp(sock: tokio::net::UdpSocket, dst: SocketAddr, mut cipher: AudioRtpCipher, rate: u32, channels: u32) {
+-    // 16-bit samples.
+-    let packet_bytes = AUDIO_FRAMES_PER_PACKET as usize * channels as usize * 2;
+-    let packet_period = Duration::from_micros(AUDIO_FRAMES_PER_PACKET as u64 * 1_000_000 / rate as u64);
+-    let ssrc: u32 = 0;
+-    let mut seq: u16 = 0;
+-    let mut ts: u32 = 0;
+-    let mut sent: u64 = 0;
+-    // What we actually send: music vs silence is invisible otherwise.
+-    let mut level = PcmLevel::new();
+-
+-    let device = std::env::var("RASCAR_AUDIO_SOURCE").ok().filter(|s| !s.is_empty());
+-    let silence = vec![0u8; packet_bytes];
+-    // Car drive 2026-09-28: capture died 2 ms after starting and the session
+-    // then sent silence for the whole trip. Now silence only bridges the gap
+-    // while capture is (re)started, retried every few seconds.
+-    const RETRY: Duration = Duration::from_secs(3);
+-    let mut failures: u32 = 0;
++    use std::collections::VecDeque;
++    let path = pibox::path("audio.sock");
++    if rate != 48000 || channels != 2 {
++        pibox::event("audio","failure",json!({"stage":13,"rate":rate,"channels":channels}));
++        return;
++    }
++    let _ = std::fs::remove_file(&path);
++    let Ok(rx) = tokio::net::UnixDatagram::bind(path) else {
++        pibox::event("audio","failure",json!({"stage":14})); return;
++    };
++    pibox::event("audio","audio_setup",json!({"rate":rate,"channels":channels}));
++    let packet_bytes = AUDIO_FRAMES_PER_PACKET as usize * 4;
++    // Some phones multiplex AAC in bursts. Start with about 117 ms of 48 kHz
++    // stereo, tolerate brief burstiness, and keep a hard bound on latency.
++    let mut samples = VecDeque::<u8>::with_capacity(65536);
++    let mut preroll=16usize;
++    let mut last_rx=None::<std::time::Instant>;
++    let (mut peak_ms,mut gap_ms)=(0usize,0u128);
++    let mut buf = vec![0u8; 32768];
++    let mut block = vec![0u8;packet_bytes];
++    let mut ts = 0u32;
++    let mut seq = 0u16;
++    let mut tick = tokio::time::interval(Duration::from_nanos(352_000_000_000 / rate as u64));
++    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++    let (mut sent, mut nonzero, mut drops, mut underruns) = (0u64,0u64,0u64,0u64);
++    let mut started = false;
+     loop {
+-        // parec resamples the Pi's output to what the stream carries.
+-        let mut capture = AudioCapture::new(rate, channels);
+-        match capture.start(device.as_deref()).await {
+-            Ok(()) => {
+-                info!("audio: streaming PCM {rate} Hz {channels}ch → {dst} (cipher={}, PT={AUDIO_PAYLOAD_TYPE})", cipher.name());
+-                let started = Instant::now();
+-                let mut last_data = Instant::now();
+-                let mut pcm: Vec<u8> = Vec::with_capacity(packet_bytes * 2);
+-                let mut read_buf = vec![0u8; packet_bytes * 2];
+-                loop {
+-                    // While nothing plays, PulseAudio suspends the output and its
+-                    // monitor delivers no data at all (not zeros): once nothing has
+-                    // come for 200 ms, fill with silence at the packet cadence
+-                    // (5 packets ≈ 37 ms ≈ the read timeout) so the car never sees
+-                    // a stalled stream. Normal gaps between parec chunks (20 ms
+-                    // latency) never reach that, so music is never padded.
+-                    match tokio::time::timeout(packet_period * 5, capture.read_chunk(&mut read_buf)).await {
+-                        Err(_) => {
+-                            if last_data.elapsed() > Duration::from_millis(200) {
+-                                pcm.extend(std::iter::repeat_n(0u8, packet_bytes * 5));
+-                            }
+-                        }
+-                        Ok(Ok(0)) => break,
+-                        Ok(Ok(n)) => {
+-                            last_data = Instant::now();
+-                            pcm.extend_from_slice(&read_buf[..n]);
+-                        }
+-                        Ok(Err(e)) => {
+-                            warn!("audio: capture read error: {e:#}");
+-                            break;
+-                        }
+-                    }
+-                    while pcm.len() >= packet_bytes {
+-                        level.add(&pcm[..packet_bytes]);
+-                        if let Some((rms, peak)) = level.take_if_older(AUDIO_LEVEL_EVERY) {
+-                            info!("audio: level sent to the car over the last {}s: rms={rms} peak={peak} (packets={sent})", AUDIO_LEVEL_EVERY.as_secs());
+-                        }
+-                        let pkt = cipher.build_packet(seq, ts, ssrc, &pcm[..packet_bytes]);
+-                        if let Err(e) = sock.send_to(&pkt, dst).await {
+-                            warn!("audio: send_to {dst} failed: {e:#} — stopping");
+-                            capture.stop().await;
+-                            return;
+-                        }
+-                        seq = seq.wrapping_add(1);
+-                        ts = ts.wrapping_add(AUDIO_FRAMES_PER_PACKET);
+-                        sent += 1;
+-                        if crate::debug::sampled(sent - 1, 3, 300) {
+-                            debug!("audio: RTP packet #{sent} (seq={seq}, ts={ts})");
+-                        }
+-                        pcm.drain(..packet_bytes);
++        tokio::select! {
++            r = rx.recv(&mut buf) => {
++                let Ok(n) = r else {break};
++                if n == 1 {
++                    samples.clear(); started=false; last_rx=None; preroll=16;
++                    peak_ms=0; gap_ms=0;
++                    continue;
++                }
++                if n == 0 || n % 4 != 0 { continue; }
++                let now=std::time::Instant::now();
++                if let Some(prev)=last_rx {
++                    let elapsed=now.duration_since(prev).as_millis();
++                    gap_ms=gap_ms.max(elapsed);
++                    if elapsed>500 {
++                        samples.clear();
++                        started=false;
++                        preroll=16;
+                     }
+                 }
+-                capture.stop().await;
+-                let lived = started.elapsed();
+-                // An immediate EOF is a failure (see parec's own message above), not an end.
+-                if lived < Duration::from_secs(1) {
+-                    failures += 1;
+-                    warn!("audio: capture ended after {} ms (failure #{failures}) — silence, retry in {}s", lived.as_millis(), RETRY.as_secs());
++                last_rx=Some(now);
++                samples.extend(&buf[..n]);
++                peak_ms=peak_ms.max(samples.len()/192);
++                if samples.len()>44*packet_bytes {
++                    let excess=samples.len()-(preroll+4)*packet_bytes;
++                    samples.drain(..excess);
++                    drops+=1;
++                }
++                if samples.len()>=preroll*packet_bytes {started=true;}
++            },
++            _ = tick.tick() => {
++                if started && samples.len() >= packet_bytes {
++                    for b in &mut block { *b = samples.pop_front().unwrap(); }
++                    if block.iter().any(|&x|x!=0) {nonzero+=1;}
+                 } else {
+-                    failures = 0;
+-                    info!("audio: capture ended after {:.0}s — silence, retry in {}s", lived.as_secs_f32(), RETRY.as_secs());
++                    if started {
++                        underruns+=1;
++                        started=false;
++                        preroll=(preroll+3).min(22);
++                    }
++                    block.fill(0);
+                 }
+-            }
+-            Err(e) => {
+-                failures += 1;
+-                if failures <= 3 || failures % 20 == 0 {
+-                    warn!("audio: capture start failed (#{failures}): {e:#} — silence, retry in {}s", RETRY.as_secs());
++                let pkt = cipher.build_packet(seq,ts,0,&block);
++                if sock.send_to(&pkt,dst).await.is_err() {
++                    pibox::event("audio","failure",json!({"stage":15})); return;
+                 }
+-            }
+-        }
+-        // Keep the car's stream fed while waiting: zeroed PCM at the packet
+-        // cadence (352 frames: 7.333 ms at 48 kHz, 22 ms at 16 kHz).
+-        let mut tick = tokio::time::interval(packet_period);
+-        let until = Instant::now() + RETRY;
+-        while Instant::now() < until {
+-            tick.tick().await;
+-            let pkt = cipher.build_packet(seq, ts, ssrc, &silence);
+-            if let Err(e) = sock.send_to(&pkt, dst).await {
+-                warn!("audio: silence send_to {dst} failed: {e:#} — stopping");
+-                return;
+-            }
+-            seq = seq.wrapping_add(1);
+-            ts = ts.wrapping_add(AUDIO_FRAMES_PER_PACKET);
+-            sent += 1;
++                seq=seq.wrapping_add(1);
++                ts=ts.wrapping_add(AUDIO_FRAMES_PER_PACKET);
++                sent+=1;
++                if sent==1 || sent%1364==0 {
++                    pibox::event("audio","audio_sent",json!({"packets":sent,"nonzero":nonzero,"drops":drops,
++                        "underruns":underruns,"queued":samples.len()/192,"ms":gap_ms,"peak":peak_ms}));
++                    peak_ms=0;
++                    gap_ms=0;
++                }
++            }
+         }
+     }
+ }
+@@ -2543,6 +2595,7 @@
+         .await
+         .context("POST /auth-setup")?;
+     if !resp.is_success() {
++        pibox::event("car","failure",json!({"stage":71,"code":resp.status}));
+         bail!("/auth-setup rejected: HTTP {}", resp.status);
+     }
+ 
+@@ -2778,12 +2831,14 @@
+             .await
+             .context("SETUP /setup (post-pair, encrypted)")?;
+         if !resp2.is_success() {
++        pibox::event("car","failure",json!({"stage":72,"code":resp2.status}));
+             bail!("← SETUP /setup (post-pair) REJECTED: HTTP {}", resp2.status);
+         }
+         let reply =
+             bplist::from_bytes(&resp2.body).context("parse post-pair SETUP /setup reply plist")?;
+         (reply, Some(pair.shared_secret))
+     } else {
++        pibox::event("car","failure",json!({"stage":72,"code":resp.status}));
+         bail!("← SETUP /setup REJECTED: HTTP {}", resp.status);
+     };
+     let event_port = setup_reply
+@@ -2812,9 +2867,11 @@
+         .await
+         .context("GET /info")?;
+     if !resp.is_success() {
++        pibox::event("car","failure",json!({"stage":73,"code":resp.status}));
+         bail!("← GET /info REJECTED: HTTP {}", resp.status);
+     }
+     let (width, height, display_uuid) = parse_info_display(&resp.body);
++    pibox::event("car","car_display",json!({"width":width,"height":height}));
+     let hid_devices = parse_hid_devices(&resp.body);
+     let hid_uuids: Vec<&str> = hid_devices.iter().map(|d| d.uuid.as_str()).collect();
+     info!("← /info: display {width}x{height} uuid={display_uuid} hidDevices={hid_uuids:?}");
+@@ -2856,6 +2913,7 @@
+     let force_kf = Arc::new(AtomicBool::new(false));
+     let modes_dirty = Arc::new(Notify::new());
+     let (touch_tx, touch_rx) = mpsc::unbounded_channel::<HidTouch>();
++    let (arm_tx,arm_rx)=tokio::sync::oneshot::channel();
+     // On a HAP-paired session the event channel is ChaCha20-encrypted with the
+     // Events keys — without this the car's `requestUI` (the signal to actually
+     // start displaying) arrives as ciphertext we can't parse, so the screen never
+@@ -2867,7 +2925,7 @@
+         let force_kf = force_kf.clone();
+         let modes_dirty = modes_dirty.clone();
+         tokio::spawn(async move {
+-            run_event_responder(event_conn, event_crypto, requestui, touch_tx, force_kf, modes_dirty, hid_devices).await
++            run_event_responder(event_conn, event_crypto, requestui, touch_tx, force_kf, modes_dirty, hid_devices,arm_rx,(width,height)).await
+         })
+     };
+ 
+@@ -2889,6 +2947,7 @@
+         .await
+         .context("RECORD /")?;
+     if !resp.is_success() {
++        pibox::event("car","failure",json!({"stage":74,"code":resp.status}));
+         bail!("← RECORD REJECTED: HTTP {}", resp.status);
+     }
+     info!("← RECORD OK");
+@@ -2945,51 +3004,18 @@
+         .await
+         .context("POST /command modesChanged")?;
+     if !resp.is_success() {
++        pibox::event("car","failure",json!({"stage":75,"code":resp.status}));
+         bail!("← modesChanged REJECTED: HTTP {}", resp.status);
+     }
+     info!("← modesChanged OK");
++    let _=arm_tx.send(());
+ 
+     // --- 6+7. SETUP / (per-stream, type 110) and open the screen data channel ---
+     let screen = open_screen_stream(&mut rtsp, peer, &display_uuid).await?;
+-
+-    // --- 8. Render the dashboard and start the encoder ---
+-    // The capture surface is sized to the car's negotiated dims (or, if a real
+-    // kiosk `:0` already exists, to its actual geometry). Capture/encode at the
+-    // EFFECTIVE geometry so x11grab never asks for a region larger than the root.
+-    let (_render_guard, cap_w, cap_h) =
+-        render::ensure_dashboard(width, height).await.context("render dashboard")?;
+-
+-    // Touch injector: map the car's HID logical space to the dashboard surface.
+-    // `(width, height)` is the display size, NOT the touch range — see HID_TOUCH_LOGICAL.
+-    // Wayland: no X display to drive with XTest — an empty display selects the
+-    // uinput touchscreen, which the compositor reads through libinput.
+-    let wayland = render::wayland_target();
+-    let touch_display = if wayland.is_some() { String::new() } else { render::x_display() };
+-    let _touch_task = spawn_touch_injector(touch_rx, HID_TOUCH_LOGICAL, (cap_w, cap_h), touch_display);
+-
+-    let mut encoder = VideoEncoder::new(VideoSettings {
+-        display: render::x_display(),
+-        wayland,
+-        width: cap_w,
+-        height: cap_h,
+-        // GOP from VideoSettings (IDR every 0.5 s by default). This used to force
+-        // an IDR on every frame, which spent the whole bitrate on intra frames
+-        // and made the car's screen blocky. A forceKeyFrame is still honoured:
+-        // `stream_screen` withholds frames until the next IDR and resends the
+-        // VideoConfig with it.
+-        ..Default::default()
+-    });
+-    encoder.start().await.context("start ffmpeg encoder")?;
+-
+-    // Screen encryption, keyed with the SAME streamConnectionID advertised in the
+-    // screen SETUP above:
+-    //   * HAP-paired session → ChaCha20-Poly1305 (DataStream), IKM = the
+-    //     pair-verify shared secret (HKDF salt "DataStream-Salt<id>", info
+-    //     "DataStream-Output-Encryption-Key"); the 128-byte frame header is AAD.
+-    //   * legacy et=NONE session → AES-128-CTR with an all-zero session key
+-    //     (catplay `derive_aes_stream_keys(&[0;16], id)`); the car's keystream
+-    //     comes from that id.
+-    // VideoConfig / KeepAlive frames stay plaintext and do NOT advance the cipher.
++    let (cap_w,cap_h)=(width,height);
++    let _touch_task = spawn_touch_forwarder(touch_rx);
++    pibox::event("car","carplay",json!({"width":width,"height":height}));
++
+     let mut cipher = screen_cipher(paired_secret.as_deref(), screen.stream_connection_id);
+ 
+     // Share the control client so `/feedback`, keepalive, the audio SETUP and
+@@ -3093,8 +3119,16 @@
+             break Err(anyhow!("screen loop without a screen stream"));
+         };
+         let handed_back = tokio::select! {
+-            r = stream_screen(&mut encoder, wr, &mut cipher, cap_w, cap_h, force_kf.clone(), stats_as_body) => Some(r),
++            r = stream_screen(wr, &mut cipher, cap_w, cap_h, force_kf.clone(), stats_as_body) => Some(r),
+             _ = wait_for_screen_owner(&mut screen_owner, crate::stream::screen::ScreenOwner::Car) => None,
++            _ = async {
++                while !feedback.is_finished() && !event_task.is_finished() {
++                    tokio::time::sleep(Duration::from_millis(500)).await;
++                }
++            } => {
++                pibox::event("car","failure",json!({"stage":8,"active":(!event_task.is_finished()) as u8}));
++                Some(Err(anyhow!("CarPlay control or event channel closed")))
++            },
+         };
+         if let Some(r) = handed_back {
+             break r;
+@@ -3106,7 +3140,7 @@
+         // The stream future is gone, so its write half is closed: no frame and
+         // no data-channel keepalive can follow. Stop the capture too.
+         drop(drain);
+-        encoder.stop().await;
++        pibox::event("car","screen_stop",json!({}));
+         send_teardown(&rtsp, &display_uuid).await;
+         info!("screen: screen stream torn down ({} ms)", t0.elapsed().as_millis());
+         match send_screen_modes_changed(&rtsp, true).await {
+@@ -3150,9 +3184,7 @@
+         cipher = screen_cipher(paired_secret.as_deref(), s.stream_connection_id);
+         // The new encoder opens with an IDR; a stale forceKeyFrame is moot.
+         force_kf.store(false, Ordering::Relaxed);
+-        if let Err(e) = encoder.start().await {
+-            break Err(e.context("restart ffmpeg encoder after the hand-back"));
+-        }
++
+         info!("screen: new screen stream ready ({} ms) — VideoConfig + keyframe follow", t1.elapsed().as_millis());
+         screen = Some(s);
+     };
+@@ -3191,115 +3223,86 @@
+     if let Some(t) = audio_task {
+         t.abort();
+     }
+-    encoder.stop().await;
++    pibox::event("car","screen_stop",json!({}));
+     // Send TEARDOWN on the control channel (media data socket already dropped).
+     send_teardown(&rtsp, &display_uuid).await;
+     // _render_guard drops here (kills Xvfb/Chromium if we started them).
+     stream_result
+ }
+ 
+-/// The screen push loop: read the H.264 elementary stream, assemble access units,
+-/// send the plaintext VideoConfig once, then encrypted VideoFrames, interleaving a
+-/// KeepAlive frame every second. Runs until the encoder hits EOF or a write fails.
++/// IPC carries one length-prefixed Annex-B access unit per message.
++/// Keepalive timers never cancel a partially completed frame read.
+ async fn stream_screen(
+-    encoder: &mut VideoEncoder,
+-    mut wr: OwnedWriteHalf,
+-    cipher: &mut VideoCipher,
+-    width: u32,
+-    height: u32,
+-    force_kf: Arc<AtomicBool>,
+-    // The receiver's `/info.keepAliveSendStatsAsBody`: selects which keepalive
+-    // form refreshes its activity timestamp. See `keepalive_stats_header`.
+-    stats_as_body: bool,
++    mut wr: OwnedWriteHalf, cipher: &mut VideoCipher, width: u32, height: u32,
++    force_kf: Arc<AtomicBool>, stats_as_body: bool,
+ ) -> Result<()> {
++    let mut stream = pibox::screen_source(width, height).await?;
+     let clock = Clock::new();
+-    let mut parser = NalParser::new();
+-    let mut assembler = AuAssembler::new();
+-    let mut latest_sps: Option<Vec<u8>> = None;
+-    let mut latest_pps: Option<Vec<u8>> = None;
+-    let mut config_sent = false;
+-    let mut keyframe_sent = false;
+-    let mut frames: u64 = 0;
+-    let mut frames_logged: u64 = 0;
+-
+-    let mut keepalive = tokio::time::interval(Duration::from_millis(1000));
+-    keepalive.tick().await; // consume the immediate first tick
+-
+-    let mut buf = vec![0u8; 256 * 1024];
+-    info!("**** STREAMING dashboard to car **** ({width}x{height}, screen cipher = {})", cipher.name());
+-
++    let (mut latest_sps, mut latest_pps) = (None, None);
++    let (mut config_sent,mut keyframe_sent) = (false,false);
++    let mut frames = 0u64;
++    let mut repeat_config=false;
++    let mut keepalive = tokio::time::interval(Duration::from_secs(1));
++    keepalive.tick().await;
++    pibox::event("car","screen_start",json!({"width":width,"height":height}));
+     loop {
+-        tokio::select! {
+-            r = encoder.read_chunk(&mut buf) => {
+-                let n = match r {
+-                    Ok(0) => break, // encoder EOF
+-                    Ok(n) => n,
+-                    Err(e) => {
+-                        warn!("screen: read from encoder failed: {e:#}");
+-                        return Err(e);
++        let read = async {
++            let size = stream.read_u32().await?;
++            anyhow::ensure!((5..=4*1024*1024).contains(&size),"invalid access unit");
++            let mut raw=vec![0;size as usize];
++            stream.read_exact(&mut raw).await?;
++            Ok::<_,anyhow::Error>(raw)
++        };
++        tokio::pin!(read);
++        let raw = loop {
++            tokio::select! {
++                r = &mut read => break r?,
++                _ = keepalive.tick() => {
++                    // A stationary phone can be silent until an IDR is requested.
++                    if force_kf.swap(false,Ordering::Relaxed) {
++                        repeat_config=true;
++                        pibox::send("input.sock",&[3]);
+                     }
+-                };
+-                // A forceKeyFrame command from the event channel: re-emit the
+-                // VideoConfig before the next IDR: resetting `config_sent` makes
+-                // `push_au` hold back P-frames until a keyframe with SPS/PPS
+-                // arrives (at most one GOP, 0.5 s), then send a fresh avcC with it.
+-                if force_kf.swap(false, Ordering::Relaxed) {
+-                    debug!("screen: forceKeyFrame honoured — re-sending VideoConfig on next AU");
+-                    config_sent = false;
+-                }
+-                for nal in parser.push(&buf[..n]) {
+-                    if let Some(au) = assembler.offer(nal) {
+-                        push_au(
+-                            &mut wr, cipher, &clock, &au, width, height,
+-                            &mut latest_sps, &mut latest_pps,
+-                            &mut config_sent, &mut keyframe_sent, &mut frames,
+-                        ).await?;
++                    if stats_as_body {
++                        send_frame(&mut wr, &keepalive_stats_header(), KEEPALIVE_STATS_BODY).await?;
++                    } else {
++                        send_frame(&mut wr, &keepalive_header(), &[]).await?;
+                     }
+                 }
+-                // Frame-flow visibility: prove the encoder keeps producing (not a
+-                // one-keyframe stall) and how many frames the car received before
+-                // any teardown.
+-                if frames >= frames_logged + 15 {
+-                    info!("screen: {frames} frames streamed to car");
+-                    frames_logged = frames;
+-                }
+-            }
+-            _ = keepalive.tick() => {
+-                if stats_as_body {
+-                    send_frame(&mut wr, &keepalive_stats_header(), KEEPALIVE_STATS_BODY)
+-                        .await
+-                        .context("send KeepAlive(stats body)")?;
+-                } else {
+-                    send_frame(&mut wr, &keepalive_header(), &[]).await.context("send KeepAlive")?;
+-                }
+-            }
+-        }
+-    }
+-
+-    // Flush the trailing access unit.
+-    if let Some(au) = assembler.finish() {
+-        push_au(
+-            &mut wr, cipher, &clock, &au, width, height,
+-            &mut latest_sps, &mut latest_pps,
+-            &mut config_sent, &mut keyframe_sent, &mut frames,
+-        )
+-        .await
+-        .ok();
+-    }
+-
+-    // Distinguish a real end from a capture that never produced a frame.
+-    match encoder.wait_exit().await {
+-        Ok(st) if !st.success() => bail!(
+-            "ffmpeg exited with {st} after {frames} frame(s) — capture failed (is an X server up on the capture display?)"
+-        ),
+-        Ok(st) => info!("screen: ffmpeg exited {st} after {frames} frame(s)"),
+-        Err(e) => warn!("screen: could not reap ffmpeg: {e:#}"),
+-    }
+-    if frames == 0 {
+-        bail!("ffmpeg produced no frames — nothing was streamed to the car");
+-    }
+-    info!("screen: streaming ended after {frames} frame(s)");
+-    Ok(())
++            }
++        };
++        let avcc=annexb_to_avcc(&raw);
++        let mut data=avcc.as_slice();
++        let mut au=Vec::new();
++        while data.len()>=4 {
++            let size=u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
++            anyhow::ensure!(size>0 && size<=data.len()-4,"bad NAL length");
++            let n=&data[4..4+size];
++            if (nal_type(n)==7 && latest_sps.as_deref()!=Some(n)) ||
++               (nal_type(n)==8 && latest_pps.as_deref()!=Some(n)) {
++                config_sent=false;
++            }
++            au.push(n.to_vec());
++            data=&data[size+4..];
++        }
++        if force_kf.swap(false,Ordering::Relaxed) {
++            repeat_config=true;
++            pibox::send("input.sock",&[3]);
++        }
++        // Do not blank an otherwise decodable picture while waiting for the next IDR.
++        if repeat_config && au.iter().any(|n| nal_type(n)==5) {
++            config_sent=false;
++            repeat_config=false;
++        }
++        let was=frames;
++        tokio::time::timeout(Duration::from_secs(3),
++            push_au(&mut wr,cipher,&clock,&au,width,height,
++                &mut latest_sps,&mut latest_pps,&mut config_sent,&mut keyframe_sent,&mut frames)
++        ).await.context("screen write stalled")??;
++        if frames!=was && (frames==1 || frames%300==0) {
++            pibox::event("car","video_sent",json!({"frames":frames}));
++        }
++    }
+ }
+ 
+ /// Send one access unit: the plaintext VideoConfig (once, gated on the first
+@@ -3338,6 +3341,7 @@
+                 let hdr = video_config_header(avcc.len() as u32, width as f32, height as f32);
+                 send_frame(wr, &hdr, &avcc).await.context("send VideoConfig")?;
+                 *config_sent = true;
++                pibox::event("car","video_config",json!({"width":width,"height":height}));
+                 info!("→ VideoConfig (avcC {}B, {width}x{height})", avcc.len());
+             }
+             // Drop stray non-keyframes (or keyframes still lacking SPS/PPS) until a
+@@ -3409,8 +3413,8 @@
+ /// encryption once a HAP pairing shared secret exists.
+ fn build_initial_setup(timing_port: u16, encrypted: bool) -> Result<Vec<u8>> {
+     let mut d = plist::Dictionary::new();
+-    d.insert("deviceID".into(), crate::DEVICE_MAC.into());
+-    d.insert("macAddress".into(), crate::DEVICE_MAC.into());
++    d.insert("deviceID".into(), crate::pibox::device_id().into());
++    d.insert("macAddress".into(), crate::pibox::device_id().into());
+     d.insert("model".into(), "iPhone8.1".into());
+     d.insert("name".into(), "iPhone".into());
+     d.insert("osName".into(), "iPhone OS".into());

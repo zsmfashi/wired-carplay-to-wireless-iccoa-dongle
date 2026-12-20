@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: 0BSD
+/dts-v1/;
+/plugin/;
+
+/ {
+    compatible = "brcm,bcm2712";
+    fragment@0 {
+        target = <&usb>;
+        __overlay__ {
+            usb-role-switch;
+            role-switch-default-mode = "peripheral";
+        };
+    };
+};

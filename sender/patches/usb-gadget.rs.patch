@@ -1,0 +1,51 @@
+--- a/carplay/src/usb/gadget.rs
++++ b/carplay/src/usb/gadget.rs
+@@ -1,3 +1,5 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! USB Gadget setup via configfs + FunctionFS — Apple-device identity.
+ //!
+ //! Configures the OrangePi 5 Plus USB-C OTG port to enumerate to the car head
+@@ -182,32 +184,6 @@
+     Ok(())
+ }
+ 
+-/// Locate the USB Device Controller to bind to.
+-///
+-/// Collect and sort so selection is deterministic across boots.  On boards that
+-/// expose more than one UDC, blindly taking the first can bind the wrong
+-/// controller — warn instead of failing silently (kept from the AA bridge's
+-/// improved find_udc).
+-fn find_udc() -> Result<String> {
+-    let udc_dir = Path::new("/sys/class/udc");
+-    if !udc_dir.exists() {
+-        anyhow::bail!("no /sys/class/udc — is the dwc3 peripheral overlay loaded?");
+-    }
+-    let mut names: Vec<String> = fs::read_dir(udc_dir)?
+-        .filter_map(|e| e.ok())
+-        .filter_map(|e| e.file_name().into_string().ok())
+-        .collect();
+-    names.sort();
+-    let name = names.first().cloned().ok_or_else(|| {
+-        anyhow::anyhow!("no UDC available. Ensure the rk3588-dwc3-peripheral overlay is enabled")
+-    })?;
+-    if names.len() > 1 {
+-        warn!("multiple UDCs present {names:?} — using {name} (set the peripheral overlay if wrong)");
+-    }
+-    info!("found UDC: {name}");
+-    Ok(name)
+-}
+-
+ /// Create the USB gadget (Apple device descriptor, four configurations, one
+ /// FunctionFS function per configuration) and mount every FunctionFS instance.
+ ///
+@@ -345,7 +321,8 @@
+ }
+ 
+ pub fn bind() -> Result<String> {
+-    let udc = find_udc()?;
++    let udc = crate::host::role_switch::UDC_NAME.to_string();
++    anyhow::ensure!(Path::new("/sys/class/udc").join(&udc).exists(), "Pi DWC2 is unavailable");
+     write_file(&gadget_path().join("UDC"), &udc)?;
+     info!("gadget bound to UDC {udc} — Apple device now visible to car");
+     Ok(udc)

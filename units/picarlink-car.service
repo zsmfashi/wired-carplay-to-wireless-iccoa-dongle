@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: 0BSD
+[Unit]
+PartOf=picarlink.target
+Description=Pi 5 wired CarPlay transmitter
+After=picarlink-log.service sys-kernel-config.mount systemd-modules-load.service
+Wants=picarlink-log.service sys-kernel-config.mount
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/picarlink/settings
+Type=simple
+ExecStart=/usr/libexec/picarlink/sender
+ExecStopPost=/usr/bin/env PI_BOX_CLEANUP=1 /usr/libexec/picarlink/sender
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+UMask=0077
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+StateDirectory=picarlink
+Environment=RASCAR_HAP_STORE=/var/lib/picarlink/hap_identity RASCAR_USB_SERIAL_STORE=/var/lib/picarlink/usb_serial
+StateDirectoryMode=0700
+Environment=RASCAR_CARPLAY_AUDIO=on RASCAR_CARPLAY_MIC=off RASCAR_PHONE_RING=off RASCAR_NOWPLAYING=off
+Environment=RASCAR_ROTATE_SERIAL=0 RASCAR_NCM_HOLD=0 RASCAR_DEFER_NCM_BIND=0 RASCAR_POST_AUTH_RESET=0
+# CarPlay only. Keep the iPod USB layout the Peugeot IVI selects, but do not run an
+# accessory session before the switch. The fallback only echoes iAP2 Detect.
+Environment=RASCAR_IAP2_HID=0 RASCAR_HIDE_CARPLAY=0 RASCAR_UAC1=on
+Environment=PI_BOX_DETECT_FALLBACK=1
+Environment=TOKIO_WORKER_THREADS=2
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=~CAP_SYS_TIME CAP_SYS_BOOT

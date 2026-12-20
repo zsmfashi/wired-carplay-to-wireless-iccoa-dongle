@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: 0BSD
+# Change only this application-owned table, atomically on each AP start.
+table inet picarlink
+flush table inet picarlink
+table inet picarlink {
+    chain input {
+        type filter hook input priority -20; policy accept;
+        iifname "eth0" tcp dport 7100 drop
+        iifname != "eth0" iifname != "lo" tcp dport 22 drop
+        iifname "wlan0" udp sport 68 udp dport 67 accept
+        iifname "wlan0" ip daddr 192.168.77.1 ip saddr 192.168.77.0/24 ct state established,related accept
+        iifname "wlan0" ip daddr 192.168.77.1 ip saddr 192.168.77.0/24 tcp dport { 57209, 15550, 19000 } accept
+        iifname "wlan0" drop
+        iifname != "lo" ip daddr 192.168.77.1 drop
+    }
+    chain forward {
+        type filter hook forward priority -20; policy accept;
+        iifname "wlan0" drop
+        oifname "wlan0" drop
+    }
+}

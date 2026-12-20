@@ -1,0 +1,17 @@
+--- a/carplay/src/stream/mod.rs
++++ b/carplay/src/stream/mod.rs
+@@ -1,3 +1,5 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! Media plumbing shared by the CarPlay session, plus the older AirPlay
+ //! screen-mirroring pipeline ([`run`]).
+ //!
+@@ -28,6 +30,8 @@
+ 
+ pub mod audio;
+ pub mod call;
++#[cfg(test)]
++#[allow(dead_code)] // Legacy local UDP path is excluded from the sender.
+ pub mod carkeys;
+ pub mod crypto;
+ pub mod input;

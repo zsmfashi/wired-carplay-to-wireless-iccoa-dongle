@@ -1,0 +1,17 @@
+--- a/carplay/src/airplay/hid.rs
++++ b/carplay/src/airplay/hid.rs
+@@ -1,3 +1,5 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! The car's HID devices (`/info` → `hidDevices[]`) and decoding of the input
+ //! reports it sends us as event-channel `hidSendReport` commands.
+ //!
+@@ -215,7 +217,7 @@
+ }
+ 
+ /// Read `size` bits at `bit_offset`, LSB first (HID report bit order).
+-fn read_bits(report: &[u8], bit_offset: usize, size: u32) -> Option<u32> {
++pub(super) fn read_bits(report: &[u8], bit_offset: usize, size: u32) -> Option<u32> {
+     if size == 0 || size > 32 || bit_offset + size as usize > report.len() * 8 {
+         return None;
+     }

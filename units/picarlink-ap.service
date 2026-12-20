@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: 0BSD
+[Unit]
+PartOf=picarlink.target
+Description=Private projection access point and DHCP
+After=picarlink-log.service systemd-modules-load.service
+Wants=picarlink-log.service
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/picarlink/settings
+Type=notify
+ExecStart=/usr/bin/python3 -B /usr/libexec/picarlink/ap.py
+Restart=always
+RestartSec=2
+TimeoutStartSec=22
+TimeoutStopSec=5
+StandardOutput=null
+StandardError=null
+StateDirectory=picarlink
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes

@@ -1,0 +1,131 @@
+--- a/carplay/src/usb/ffs.rs
++++ b/carplay/src/usb/ffs.rs
+@@ -1,3 +1,5 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! USB FunctionFS implementation for the CarPlay transmitter (Phase 1).
+ //!
+ //! We enumerate to the car as a real-iPhone-shaped Apple device and answer the
+@@ -36,6 +38,7 @@
+ //!      returns on the role switch, closing all ep0 fds on the way out.
+ 
+ use anyhow::{bail, Context, Result};
++use super::pre_switch::Probe;
+ use nix::errno::Errno;
+ use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+ use std::fs::File;
+@@ -531,7 +534,7 @@
+ 
+ /// Perform the data/status stage for `answer`; returns a description for the
+ /// `→ SETUP #n answered` line.
+-fn answer_setup(file: &File, setup: &Setup, answer: Answer) -> Result<String> {
++fn answer_setup(file: &File, setup: &Setup, answer: Answer, config: u8, probe: &mut Probe) -> Result<String> {
+     let len = setup.length as usize;
+     match answer {
+         Answer::HidReport => {
+@@ -557,6 +560,9 @@
+         Answer::AckOut => {
+             let data = ep0_read(file.as_raw_fd(), len).map_err(std::io::Error::from)?;
+             let tag = if (setup.request_type, setup.request) == (0x21, 0x09) {
++                if config == 2 {
++                    probe.observe(&data, std::time::Instant::now(), super::pre_switch::delay_ms());
++                }
+                 forward_hid_report(&data);
+                 format!(" SET_REPORT id={}", setup.value & 0xff)
+             } else {
+@@ -682,6 +688,7 @@
+     );
+ 
+     let mut setup_count: u64 = 0;
++    let mut probe = Probe::Idle;
+     let mut last_udc: Option<(String, String)> = None;
+     let grace = role_switch_grace();
+     // When the car last configured us without (yet) asking for CarPlay.
+@@ -717,6 +724,7 @@
+                     Err(e) => warn!("re-presentation failed: {e:#}"),
+                 }
+                 configured_at = None;
++                probe = Probe::Idle;
+                 last_udc = None; // log the state after the reconnect
+             }
+         }
+@@ -741,15 +749,21 @@
+             if !revents.intersects(PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP) {
+                 continue;
+             }
+-            if let Some(outcome) = handle_event(ep, &mut setup_count)? {
++            if let Some(outcome) = handle_event(ep, &mut setup_count, &mut probe)? {
+                 return Ok(outcome);
+             }
+         }
++        // Process all ready EP0 requests before the deadline. Never block EP0
++        // on the interrupt endpoint, even if the car stops polling it.
++        if let Some(detect) = probe.take_echo(std::time::Instant::now()) {
++            let queued = super::hid_iap2::spawn_writer().send(detect).is_ok();
++            crate::pibox::event("usb","iap",serde_json::json!({"stage":65,"tx":queued as u8}));
++        }
+     }
+ }
+ 
+ /// Read and handle one event from `ep`.  Returns `Some` on the role switch.
+-fn handle_event(ep: &Ep0, setup_count: &mut u64) -> Result<Option<CaptureOutcome>> {
++fn handle_event(ep: &Ep0, setup_count: &mut u64, probe: &mut Probe) -> Result<Option<CaptureOutcome>> {
+     let c = ep.config;
+     let mut event = [0u8; EVENT_SIZE];
+     let n = match nix::unistd::read(ep.file.as_raw_fd(), &mut event) {
+@@ -769,6 +783,15 @@
+     }
+ 
+     let event_type = event[8];
++    if c == 2 && matches!(event_type, FUNCTIONFS_ENABLE | FUNCTIONFS_DISABLE | FUNCTIONFS_UNBIND) {
++        *probe = Probe::Idle;
++    }
++    if c == 2 && event_type == FUNCTIONFS_SUSPEND {
++        *probe = Probe::Closed;
++    }
++    if matches!(event_type,FUNCTIONFS_ENABLE|FUNCTIONFS_DISABLE|FUNCTIONFS_SUSPEND|FUNCTIONFS_RESUME) {
++        crate::pibox::event("usb","enumeration",serde_json::json!({"type":event_type,"code":c}));
++    }
+     let t_ms = crate::debug::elapsed_ms();
+     debug!(
+         "FFS event raw {} [c.{c}] (t+{t_ms} ms): {}",
+@@ -807,6 +830,14 @@
+             );
+ 
+             let role_switch = setup.is_role_switch();
++            if setup.request_type==0xC0 && setup.request==CARPLAY_ROLE_READ_REQ {
++                *probe = Probe::Closed;
++                crate::pibox::event("usb","role_read",serde_json::json!({"code":c}));
++            }
++            if setup.request_type==REQTYPE_VENDOR_OUT && setup.request==CARPLAY_ROLE_SWITCH_REQ && setup.value==0 {
++                *probe = Probe::Closed;
++                crate::pibox::event("usb","role_stay",serde_json::json!({"code":c}));
++            }
+             if role_switch {
+                 info!("**** CARPLAY ROLE-SWITCH REQUEST **** [c.{c}] car asked the iPhone to become USB host (40 51 wValue=1)");
+             }
+@@ -825,7 +856,15 @@
+             }
+ 
+             let answer = classify(&setup);
+-            match answer_setup(&ep.file, &setup, answer) {
++            let response = answer_setup(&ep.file, &setup, answer, c, probe);
++            if role_switch {
++                let errno=response.as_ref().err().and_then(|e| e.downcast_ref::<std::io::Error>())
++                    .and_then(|e| e.raw_os_error()).unwrap_or(0);
++                crate::pibox::event("usb","role_ack",serde_json::json!({
++                    "code":c,"ready":response.is_ok() as u8,"errno":errno
++                }));
++            }
++            match response {
+                 Ok(description) => info!(
+                     "→ SETUP #{n} [c.{c}] (bRequest=0x{:02x}) answered at t+{} ms: {description}",
+                     setup.request,
+@@ -1003,3 +1042,7 @@
+         assert_eq!(represent_wait(ROLE_SWITCH_GRACE, 1), ROLE_SWITCH_GRACE_MAX);
+     }
+ }
++
++#[cfg(test)]
++#[path = "pre_switch_events.rs"]
++mod pre_switch_events;

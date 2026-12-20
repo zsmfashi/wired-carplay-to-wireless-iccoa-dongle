@@ -1,0 +1,224 @@
+--- a/carplay/src/main.rs
++++ b/carplay/src/main.rs
+@@ -1,3 +1,5 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Pi CarLink contributors, adapted for Pi 5 on 2026-12-20.
+ //! RasCar CarPlay Transmitter — Main Orchestrator (Path A, Phase 1).
+ //!
+ //! # What this is
+@@ -45,9 +47,15 @@
+ //! - Grep-able markers: `Phase <X> START` / `Phase <X> END`, `FFS event`,
+ //!   `ROLE-SWITCH RESULT`, `iAP2 LINK STATE`, `iAP2 DEVICE STATE`, `PANIC`.
+ 
++mod pibox;
++mod ivi;
+ mod airplay;
+ mod debug;
++#[cfg(test)]
++#[allow(dead_code)] // Retain upstream tests only. The box never sets time from vehicle data.
+ mod gps_clock;
++#[cfg(test)]
++#[allow(dead_code)] // Retain upstream tests only. No head unit inventory in production.
+ mod headunit;
+ mod host;
+ mod iap2;
+@@ -63,16 +71,8 @@
+ use debug::PhaseTimer;
+ use usb::{ffs, gadget};
+ 
+-/// The single device MAC we present EVERYWHERE we claim an identity — the
+-/// `_carplay-ctrl` TXT `id`, the AirPlay SETUP `deviceID`/`macAddress`, and the
+-/// mirroring stream SETUP. A real iPhone uses one MAC across all of these; we had
+-/// four different placeholders, which a car that correlates the advertised id with
+-/// the AirPlay identity could reject. Apple OUI `d0:81:7a` for plausibility; the
+-/// per-session `sessionUUID` stays random (as on a real device).
+-pub const DEVICE_MAC: &str = "d0:81:7a:c0:ff:ee";
+-
+ #[derive(Parser)]
+-#[command(name = "rascar-carplay", about = "RasCar CarPlay Transmitter (Phase 1: Apple enumeration + role-switch capture)")]
++#[command(name = "picarlink", about = "PiCarLink wired CarPlay sender for Raspberry Pi 5")]
+ struct Cli {
+     /// Enable debug logging (per-request hex, descriptor byte counts).
+     #[arg(long)]
+@@ -155,55 +155,39 @@
+         info!("mdns-selftest: done");
+         return Ok(());
+     }
+-
+-    // Pre-warm the video render pipeline (Xvfb + Chromium) NOW, before the ~6 s USB
+-    // handshake, so it is painting by the time Phase 4/5 reaches screen SETUP. The
+-    // car tears the CarPlay session down at a FIXED ~7.8 s from enumeration; cold-
+-    // starting Chromium at screen SETUP (the end of the RTSP handshake) never yields
+-    // a keyframe in time. Held for the process lifetime; run_carplay's own
+-    // ensure_dashboard then finds this X server up and reuses it (instant ffmpeg
+-    // keyframe). 1200×512 matches the Jaguar F-PACE display negotiated at /info.
+-    //
+-    // Bounded: it runs BEFORE the USB gadget exists, so a render start that
+-    // hangs keeps the car from ever seeing us (2026-09-30 drive 3: a wedged
+-    // compositor + unbounded wlr-randr, no connection all drive). Past the cap
+-    // the half-started kiosk is dropped (killed) and screen SETUP cold-starts.
+-    let _render_prewarm = match tokio::time::timeout(
+-        std::time::Duration::from_secs(20),
+-        stream::render::ensure_dashboard(1200, 512),
+-    )
+-    .await
+-    {
+-        Ok(Ok(guard)) => Some(guard),
+-        Ok(Err(e)) => {
+-            warn!("render pre-warm failed (will cold-start at screen SETUP): {e:#}");
+-            None
+-        }
+-        Err(_) => {
+-            warn!("render pre-warm did not finish within 20 s — dropped, carrying on with the USB start (will cold-start at screen SETUP)");
+-            None
+-        }
+-    };
+-
+-    // Advertise `_carplay-ctrl._tcp` NOW, before the USB handshake, so avahi has
+-    // probed + committed the record long before the car browses it (~t+3 s) and can
+-    // answer authoritatively on the NCM link the instant it appears. Held for the
+-    // process. Without it the car tears the session down when it cannot resolve
+-    // `_carplay-ctrl` in time.
++    if std::env::var_os("PI_BOX_CLEANUP").is_some() {
++        let _ = gadget::remove();
++        return host::role_switch::set_role("device");
++    }
++    if std::env::var_os("PI_BOX_DWC2_TEST").is_some() {
++        use std::fs;
++        let path = "/sys/class/udc/1000480000.usb";
++        anyhow::ensure!(fs::read_to_string(format!("{path}/state"))?.trim()=="not attached"
++            && fs::read_to_string(format!("{path}/current_speed"))?.trim()=="UNKNOWN"
++            && fs::read_to_string(format!("{path}/function"))?.trim().is_empty(),
++            "disconnect USB data and stop the production USB service first");
++        let switched = host::role_switch::switch_to_host()?;
++        host::role_switch::log_role_snapshot("selftest");
++        println!("DWCTest host-ready");
++        tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
++        switched.revert_to_device();
++        anyhow::ensure!(fs::read_to_string(format!("{path}/state"))?.trim()=="not attached",
++            "DWC2 device mode did not return");
++        println!("DWCTest peripheral-ready");
++        return Ok(());
++    }
++    host::role_switch::set_role("device")?;
++    pibox::event("usb", "start", serde_json::json!({}));
++
+     let _ctrl_adv = host::ctrl_advertise::spawn();
+ 
+-    // Android persona probe (RASCAR_PERSONA=android): no Apple gadget at all.
+-    if usb::aoa_probe::enabled() {
+-        return usb::aoa_probe::run().await;
+-    }
+-
+-    info!("=== RasCar CarPlay Transmitter — Phase 1 (Apple enumeration + role-switch capture) ===");
++    info!("PiCarLink starting wired projection");
+ 
+     // Phase 1a: USB gadget + FunctionFS setup, presenting an Apple iPhone identity.
+     info!("=== Phase 1a: USB Gadget Setup (Apple iPhone identity) ===");
+     let phase = PhaseTimer::start("1a");
+     let created = gadget::create()
+-        .context("gadget setup failed — ensure the rk3588-dwc3-peripheral overlay is enabled and run as root");
++        .context("Pi 5 configfs gadget setup").inspect_err(|_| pibox::event("usb","failure",serde_json::json!({"stage":1})));
+     phase.end(&created);
+     created?;
+ 
+@@ -227,6 +211,7 @@
+     }
+     info!("carplay transmitter shutdown complete (t+{} ms)", debug::elapsed_ms());
+ 
++    let _ = host::role_switch::set_role("device");
+     run_result
+ }
+ 
+@@ -288,14 +273,19 @@
+         .context("joining the FunctionFS init task")
+         .and_then(|r| r);
+     phase.end(&opened);
+-    let ep0s = opened?;
++    let ep0s = opened.inspect_err(|_| pibox::event("usb","failure",serde_json::json!({"stage":2})))?;
+ 
+     // Phase 1c: Bind to the UDC — the car now sees an Apple device and enumerates.
+     info!("=== Phase 1c: Bind to UDC (device visible to car) ===");
+     let phase = PhaseTimer::start("1c");
+     let bound = gadget::bind();
+     phase.end(&bound);
+-    let udc = bound?;
++    let udc = bound.inspect_err(|_| pibox::event("usb","failure",serde_json::json!({"stage":3})))?;
++    pibox::event("usb","usb_bound",serde_json::json!({
++        "active":usb::hid_iap2::enabled() as u8,
++        "ready":(!ffs::hide_carplay_capability()) as u8,
++        "ms":usb::pre_switch::delay_ms()
++    }));
+ 
+     // Phase 1d: answer control requests on every ep0 until the role switch.
+     info!("=== Phase 1d: Capture Car Control Requests ===");
+@@ -322,7 +312,10 @@
+ 
+     match capture {
+         // All ep0 fds are closed; Phase 3 fully removes the gadget before the switch.
+-        Ok(ffs::CaptureOutcome::RoleSwitchRequested) => run_phase3_and_iap2().await,
++        Ok(ffs::CaptureOutcome::RoleSwitchRequested) => {
++            pibox::event("usb","usb_switch",serde_json::json!({}));
++            run_phase3_and_iap2().await
++        },
+         Err(e) => {
+             error!("ep0 capture ended: {e:#}");
+             Err(e)
+@@ -442,7 +435,8 @@
+     let phase = PhaseTimer::start("3");
+     let phase3 = host::run(gadget::remove).await.context("Phase 3");
+     phase.end(&phase3);
+-    let outcome = phase3?;
++    let outcome = phase3.inspect_err(|_| pibox::event("usb","failure",serde_json::json!({"stage":4})))?;
++    pibox::event("usb","connected",serde_json::json!({"stage":4}));
+ 
+     info!(
+         "phase3 outcome: car vid=0x{:04x} pid=0x{:04x}; iAP2 iface #{}; ncm iface {:?}",
+@@ -495,6 +489,7 @@
+             let ncm = host::bring_up_ncm(&pre, &sysfs).await;
+             if let Some(ll) = ncm.as_ref().and_then(|n| n.link_local.as_deref()) {
+                 host::ctrl_advertise::publish_ncm_address(ll);
++                    pibox::event("usb","ncm",serde_json::json!({}));
+                 info!(
+                     "ncm: EARLY bring-up done at t+{} ms — _carplay-ctrl can answer now",
+                     crate::debug::elapsed_ms()
+@@ -532,6 +527,7 @@
+                 .run_until_ready(&challenge, &mut observer)
+                 .await
+                 .context("iAP2 Device bring-up over USB host transport");
++            pibox::event("usb", if brought_up.is_ok() {"iap"} else {"failure"},serde_json::json!({"stage":5}));
+             phase.end(&brought_up);
+             match brought_up {
+                 Ok(ready) => break (device, ready),
+@@ -675,6 +671,7 @@
+             if !addr_published {
+                 if let Some(ll) = ncm.as_ref().and_then(|n| n.link_local.as_deref()) {
+                     host::ctrl_advertise::publish_ncm_address(ll);
++                    pibox::event("usb","ncm",serde_json::json!({}));
+                     addr_published = true;
+                 }
+             }
+@@ -694,6 +691,7 @@
+                         "Phase 4: dialling the car's link-local {ll} straight from the neighbour \
+                          table — skipping avahi-browse (same address, ~0.8 s cheaper)"
+                     );
++                    pibox::event("usb","discovery",serde_json::json!({"count":1,"stage":6}));
+                     break vec![host::ncm::AirPlayEndpoint {
+                         service_type: "_airplay._tcp".into(),
+                         name: "car (neighbour table)".into(),
+@@ -706,6 +704,7 @@
+             }
+ 
+             let targets = host::discover_airplay(ncm.as_ref()).await;
++            pibox::event("usb","discovery",serde_json::json!({"count":targets.len(),"stage":6}));
+             info!(
+                 "ncm link={:?}; {} airplay endpoint(s) (discovery attempt #{attempt})",
+                 ncm.as_ref().map(|n| (n.ifname.clone(), n.link_local.clone())),
+@@ -778,6 +777,7 @@
+             info!("Phase 4/5: attempting CarPlay session against {} [{}]:{}", ep.name, ep.address, ep.port);
+             let phase = PhaseTimer::start("4");
+             let session = airplay::carplay_session::run_carplay(ep).await;
++            pibox::event("car", if session.is_ok() {"disconnected"} else {"failure"},serde_json::json!({"stage":7}));
+             phase.end(&session);
+             match session {
+                 Ok(()) => {
